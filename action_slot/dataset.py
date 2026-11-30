@@ -77,13 +77,15 @@ class ACTION_SLOT_LMDBDataset(BaseDataset):
         # None = tự động (bật readahead cho ổ mạng/FUSE, tắt cho ổ cục bộ)
         self.lmdb_readahead = lmdb_readahead
         self.fast_decode = fast_decode
-        self.seed = seed
+        self.seed = int(seed)
         self.sequence_len = sequence_len
         self.mask_every_frame = mask_every_frame
         self.min_frames = min_frames
         self.filter_non_contiguous = filter_non_contiguous
         self.use_obj_mask = use_obj_mask
         self.num_samples = num_samples
+        self.stratified_sampling: bool = bool(kwargs.get("stratified_sampling", True))
+        self._clip_rng = random.Random(self.seed)
 
         # 1. Normalize data_root(s) into a unified list of paths
         raw_roots = data_roots if data_roots is not None else data_root
@@ -337,12 +339,7 @@ class ACTION_SLOT_LMDBDataset(BaseDataset):
                             self.label = cached.get("label", {})
                             if not disable_tqdm:
                                 print(f"[{self.split.upper()} DATASET] Nạp siêu tốc {len(self.videos_path)} scenarios từ file cache: {cp}")
-                            total = len(self.videos_path)
-                            indices = list(range(total))
-                            rng = random.Random(self.seed)
-                            rng.shuffle(indices)
-                            if self.num_samples:
-                                indices = indices[:self.num_samples]
+                            indices = self._select_indices(disable_tqdm=disable_tqdm)
                             return [{"lmdb_idx": idx} for idx in indices]
                     except Exception:
                         pass
@@ -614,14 +611,81 @@ class ACTION_SLOT_LMDBDataset(BaseDataset):
             else:
                 print(f"  + Số video bị khuyết số frame ở giữa  : {non_contiguous_count}")
 
-        indices = list(range(total))
-        rng = random.Random(self.seed)
-        rng.shuffle(indices)
-
-        if self.num_samples:
-            indices = indices[:self.num_samples]
-
+        indices = self._select_indices(disable_tqdm=disable_tqdm)
         return [{"lmdb_idx": idx} for idx in indices]
+
+    def _select_indices(self, disable_tqdm: bool = False) -> List[int]:
+        """Select scenario indices deterministically by `self.seed`.
+
+        When `0 < self.num_samples < total` and `self.stratified_sampling` is True,
+        uses greedy multi-label chi-square stratification over the 64 actor classes
+        and 4 ego classes so the sampled subset mirrors the full split's GT distribution.
+        """
+        total = len(self.videos_path)
+        if not self.num_samples or self.num_samples >= total or not self.stratified_sampling:
+            indices = list(range(total))
+            random.Random(self.seed).shuffle(indices)
+            if self.num_samples and self.num_samples < total:
+                indices = indices[: int(self.num_samples)]
+            return indices
+
+        k = int(self.num_samples)
+        num_actor = 64
+        num_ego = 4
+        Y = np.zeros((total, num_actor + num_ego), dtype=np.float64)
+
+        for i, item in enumerate(self.videos_path):
+            lbl = item.get("label") or self.label.get(item.get("scenario_key", ""), {})
+            agents = lbl.get("agents")
+            if agents is not None:
+                arr = np.asarray(agents, dtype=np.float64)
+                n_copy = min(num_actor, arr.shape[0])
+                Y[i, :n_copy] = (arr[:n_copy] > 0.5).astype(np.float64)
+            ego_val = lbl.get("ego")
+            if ego_val is not None:
+                e_idx = int(ego_val)
+                if 0 <= e_idx < num_ego:
+                    Y[i, num_actor + e_idx] = 1.0
+
+        full_counts = Y.sum(axis=0)
+        target_counts = (k / float(total)) * full_counts
+        weights = 1.0 / (target_counts + 0.5)
+        weights[num_actor:] *= 0.5  # Keep 64 actor classes primary while balancing ego
+
+        np_rng = np.random.RandomState(self.seed)
+        selected: List[int] = []
+        remaining = np.ones(total, dtype=bool)
+        cur_counts = np.zeros(num_actor + num_ego, dtype=np.float64)
+
+        for _ in range(k):
+            rem_idx = np.flatnonzero(remaining)
+            rem_counts = target_counts - cur_counts
+            # Exact delta in sum_c w_c * (T_c - S_c)^2 for adding each candidate sample
+            delta = Y[rem_idx] @ (weights * (1.0 - 2.0 * rem_counts))
+            delta = delta + np_rng.uniform(0.0, 1e-7, size=rem_idx.shape[0])
+            chosen = int(rem_idx[int(np.argmin(delta))])
+            selected.append(chosen)
+            remaining[chosen] = False
+            cur_counts += Y[chosen]
+
+        random.Random(self.seed).shuffle(selected)
+
+        if not disable_tqdm:
+            full_act_p = full_counts[:num_actor] / max(total, 1)
+            sub_act_p = cur_counts[:num_actor] / max(k, 1)
+            mae_act = float(np.mean(np.abs(full_act_p - sub_act_p)))
+            max_act = float(np.max(np.abs(full_act_p - sub_act_p)))
+            active_full = int((full_counts[:num_actor] > 0).sum())
+            active_sub = int((cur_counts[:num_actor] > 0).sum())
+            full_ego_p = np.round(full_counts[num_actor:] / max(total, 1), 3).tolist()
+            sub_ego_p = np.round(cur_counts[num_actor:] / max(k, 1), 3).tolist()
+            print(
+                f"[{self.split.upper()} STRATIFIED] seed={self.seed} | k={k}/{total} | "
+                f"active_cls={active_sub}/{active_full} | actor_MAE={mae_act:.4f} (max={max_act:.4f}) | "
+                f"ego_full={full_ego_p} vs sub={sub_ego_p}"
+            )
+
+        return selected
 
     def get_first_n_images_by_prefix(self, env, prefix_path: str, num_images: int = 16):
         """Retrieve up to num_images from LMDB matching prefix."""
@@ -717,7 +781,7 @@ class ACTION_SLOT_LMDBDataset(BaseDataset):
 
         if videos_clips:
             if self.split == "train":
-                sample_idx = random.randint(0, len(videos_clips) - 1)
+                sample_idx = self._clip_rng.randint(0, len(videos_clips) - 1)
             else:
                 sample_idx = len(videos_clips) // 2
 
@@ -812,3 +876,4 @@ class ACTION_SLOT_LMDBDataset(BaseDataset):
         """Restore dataset state in worker processes."""
         self.__dict__.update(state)
         self.env_cache = {}
+        self._clip_rng = random.Random(self.seed)

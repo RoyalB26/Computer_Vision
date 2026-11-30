@@ -66,7 +66,7 @@ data:
     num_workers: 0
     prefetch_factor: 2
     persistent_workers: True
-    num_samples: 64
+    num_samples: 128
 # 3. Optimizer Configuration (đồng bộ với D:\v7\Action-slot: lr=5e-4, wd=0.07)
 optimizer:
   type: "AdamW"
