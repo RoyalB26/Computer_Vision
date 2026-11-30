@@ -49,7 +49,7 @@ data:
     num_workers: 2          # Kaggle có 4 vCPU; accelerate chạy 2 rank -> 2 worker/rank = 4 worker tổng (tránh tranh chấp CPU)
     prefetch_factor: 2
     persistent_workers: True
-
+    num_samples: 512
   val:
     dataset:
       type: "ACTION_SLOT_LMDBDataset"
@@ -66,7 +66,7 @@ data:
     num_workers: 0
     prefetch_factor: 2
     persistent_workers: True
-
+    num_samples: 64
 # 3. Optimizer Configuration (đồng bộ với D:\v7\Action-slot: lr=5e-4, wd=0.07)
 optimizer:
   type: "AdamW"
