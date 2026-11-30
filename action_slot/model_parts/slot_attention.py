@@ -86,7 +86,7 @@ class SlotAttention(nn.Module):
         self.pool = nn.AdaptiveAvgPool1d(1)
         self.pe = SoftPositionEmbed3D(dim, [resolution[0], resolution[1], resolution[2]])
 
-    def get_3d_slot(self, slots, inputs):
+    def get_3d_slot(self, slots, inputs, v_extra=None):
         b, l, h, w, d = inputs.shape
         inputs = self.pe(inputs)
         inputs = torch.reshape(inputs, (b, -1, d))
@@ -101,6 +101,8 @@ class SlotAttention(nn.Module):
         b, n, d = inputs.shape
         inputs = self.norm_input(inputs)
         k, v = self.to_k(inputs), self.to_v(inputs)
+        if v_extra is not None:
+            v = v + v_extra
         slots = self.norm_slots(slots)
         q = self.to_q(slots)
         dots = torch.einsum('bid,bjd->bij', q, k) * self.scale
@@ -117,10 +119,10 @@ class SlotAttention(nn.Module):
         return slots, attn_ori
 
     
-    def forward(self, inputs, num_slots=None):
+    def forward(self, inputs, num_slots=None, v_extra=None):
         b, nf, h, w, d = inputs.shape
         mu = self.slots_mu.expand(1, self.num_slots, -1)
         sigma = self.slots_sigma.expand(1, self.num_slots, -1)
         slots = (mu + sigma * self.slots_eps).expand(b, -1, -1)
-        slots_out, attns = self.get_3d_slot(slots, inputs)
+        slots_out, attns = self.get_3d_slot(slots, inputs, v_extra=v_extra)
         return slots_out, attns

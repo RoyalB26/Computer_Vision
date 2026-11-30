@@ -1,0 +1,16 @@
+component,module_group,params_k,act_mean,act_std,neg_frac,zero_frac,l2_mean,fg_bg_energy_ratio,fg_mass_pct,temporal_energy_ratio,temporal_fg_bg_ratio,spatial_decorr,temporal_decorr
+backbone.block0 (Stem //2),backbone,0.82,0.7618,0.8273,0.0,0.2682,5.3855,0.9238,43.0842,0.3555,0.864,0.0517,0.0877
+backbone.block1 (ResStage1 //4),backbone,15.37,3.5671,2.3644,0.0,0.0459,20.6259,0.9188,42.9766,0.3684,0.9148,0.0912,0.0948
+backbone.block2 (ResStage2 //8),backbone,73.25,3.8549,2.126,0.0,0.0296,30.3372,0.9728,44.3968,0.3171,1.0572,0.0775,0.0722
+backbone.block3 (ResStage3 //16),backbone,569.26,3.6535,2.445,0.0,0.073,42.941,0.9956,43.4673,0.3423,1.1189,0.0847,0.0711
+backbone.block4 (ResStage4 //32),backbone,1347.44,0.9143,1.2092,0.0,0.3545,20.7015,1.0154,39.2765,0.4416,1.2122,0.1174,0.0616
+proj.conv3d (192->256),proj,49.79,0.2563,0.4134,0.0,0.4884,7.3665,1.2283,43.8436,0.6734,1.2885,0.2568,0.1317
+proj.conv3d_ego (192->128),proj,25.09,0.0506,2.0963,0.3712,0.0,18.641,0.9044,36.3235,0.7979,1.1305,0.2344,0.1373
+slot.pe_3d (SoftPosEmbed3D),slot,1.79,1.0897,0.9314,0.074,0.0,22.8433,1.0195,39.3827,0.331,1.2841,0.077,0.0353
+slot.token_mlp (FC1->FC2),slot,132.1,0.1889,4.3957,0.4695,0.0,59.7902,0.3361,17.6707,0.3661,0.7807,0.132,0.0599
+slot.keys (to_k),slot,65.79,0.0217,1.3463,0.4912,0.0,19.9617,0.671,29.9707,0.3929,2.7654,0.1301,0.072
+slot.values (to_v),slot,65.79,-0.1798,1.3316,0.5299,0.0,20.0638,1.656,51.2611,0.4781,2.676,0.1596,0.0725
+slot.slots_pre_ffn (Attn Out),slot,66.82,-0.3796,1.3175,0.5406,0.0,21.6355,nan,nan,nan,nan,nan,nan
+slot.slots_post_ffn (FFN Out),slot,132.1,-0.5381,1.4354,0.5828,0.0,23.9673,nan,nan,nan,nan,nan,nan
+head.actor (Logits),head,24.67,-2.8867,6.0776,0.66,0.0,11.0314,nan,nan,nan,nan,nan,nan
+head.ego (Logits),head,0.52,-2.0129,4.7659,0.7206,0.0,9.2227,nan,nan,nan,nan,nan,nan

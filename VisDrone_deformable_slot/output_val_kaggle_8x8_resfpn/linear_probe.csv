@@ -1,0 +1,5 @@
+layer,num_samples,probe_acc_all,probe_acc_small,probe_acc_tiny
+backbone.feat4 (//8),24691,62.2,56.8,47.27
+neck.P3 (//8),24691,67.22,63.01,55.09
+slot.cls_P3 (FiLM),24691,65.98,62.07,54.36
+patch.cls_P3 (Deform+HR),24691,67.12,63.41,56.32

@@ -13,18 +13,23 @@ custom_imports:
   - "action_slot.metrics"
   - "action_slot.scheduler"
   - "action_slot.hooks"
+  - "action_slot.evaluator"
 
 # 1. Model Configuration: Hand Digit Detector with Deformable Slot Attention Head
 model:
   type: "ActionSlotModel"
   num_ego_class: 4
   num_actor_class: 64
-  num_slots: 32
+  num_slots: 64
   slot_dim: 256
   ego_c: 128
   bg_slot: true
   dropout: 0.5
-  finetune_last_n_stages: 2  # Chỉ fine-tune 2 stage cuối của backbone (đặt unfreeze_all: true nếu muốn mở toàn bộ như v7)
+  unfreeze_all: true
+  use_yolo_v_inject: true
+  yolo_weights: "yolo11n.pt"
+  yolo_keyframe_stride: 4
+  yolo_proj_dim: 128
 
 # 2. Dataset Configuration
 # Hỗ trợ cấu hình nhiều data_root dưới dạng danh sách (list) hoặc đường dẫn đơn (str)
@@ -34,7 +39,6 @@ data:
       type: "ACTION_SLOT_LMDBDataset"
       data_root:
         - "D:/apps/Datasets/TACO/data"
-        - "D:/apps/Datasets/TACO/part2"
       split: "train"
       sequence_len: 16
       seed: 42
@@ -49,7 +53,6 @@ data:
       type: "ACTION_SLOT_LMDBDataset"
       data_root:
         - "D:/apps/Datasets/TACO/data"
-        - "D:/apps/Datasets/TACO/part2"
       split: "val"
       sequence_len: 16
       seed: 42
@@ -101,6 +104,11 @@ hooks:
     mode: "max"                             # mAP càng cao càng tốt
     max_keep_ckpts: 5                       # Giữ tối đa 5 checkpoint gần nhất để tiết kiệm dung lượng
     filename_tmpl: "epoch_{}.pth"
+
+evaluator:
+  type: ActionSlotEvaluator
+
+  run_ablations: true
 
 # 7. Training Engine Configuration
 train_cfg:

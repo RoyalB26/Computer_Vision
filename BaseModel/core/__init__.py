@@ -12,6 +12,7 @@ from .registrar import (
     BACKBONES,
     COLLATE_FUNCTIONS,
     DATASETS,
+    EVALUATORS,
     HEADS,
     HOOKS,
     LAYERS,
@@ -23,6 +24,7 @@ from .registrar import (
     SCHEDULERS,
     TRANSFORMS,
 )
+from .evaluator import BaseComponentEvaluator
 from .registry import Registry, build_from_cfg
 from .trainer import BaseTrainer
 
@@ -30,6 +32,7 @@ __all__ = [
     "Registry",
     "build_from_cfg",
     "BaseTrainer",
+    "BaseComponentEvaluator",
     "BaseHook",
     "CheckpointHook",
     "LoggerHook",
@@ -46,6 +49,7 @@ __all__ = [
     "TRANSFORMS",
     "LOSSES",
     "METRICS",
+    "EVALUATORS",
     "HOOKS",
     "OPTIMIZERS",
     "SCHEDULERS",

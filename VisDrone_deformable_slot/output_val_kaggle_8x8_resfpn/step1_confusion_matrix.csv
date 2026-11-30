@@ -1,0 +1,11 @@
+gt_class,gt_count,matched,correct,acc_pct,within_group_err,cross_group_err,top_confused,pred_pedestrian,pred_people,pred_bicycle,pred_car,pred_van,pred_truck,pred_tricycle,pred_awning-tricycle,pred_bus,pred_motorcycle
+pedestrian,8844,5058,4413,87.25,355,290,"people (7.0%), motorcycle (3.4%)",4413,355,95,12,3,0,7,1,0,172
+people,5125,3732,2166,58.04,966,600,"pedestrian (25.9%), motorcycle (12.6%)",966,2166,101,4,0,0,23,2,0,470
+bicycle,1287,785,370,47.13,218,197,"motorcycle (27.8%), pedestrian (17.7%)",139,42,370,3,0,0,13,0,0,218
+car,14064,12508,11815,94.46,418,275,"van (3.3%), awning-tricycle (0.7%)",14,1,1,11815,418,78,73,87,4,17
+van,1975,1736,761,43.84,871,104,"car (50.2%), truck (3.4%)",0,0,0,871,761,59,9,29,6,1
+truck,750,504,235,46.63,20,249,"car (29.4%), van (11.9%)",0,0,0,148,60,235,18,21,20,2
+tricycle,1045,776,379,48.84,78,319,"motorcycle (18.9%), car (13.5%)",21,18,14,105,5,9,379,78,0,147
+awning-tricycle,532,392,106,27.04,104,182,"tricycle (26.5%), car (26.0%)",11,5,3,102,18,11,104,106,0,32
+bus,251,179,92,51.4,58,29,"truck (32.4%), van (8.4%)",0,0,0,13,15,58,0,1,92,0
+motorcycle,4886,3990,2549,63.88,488,953,"bicycle (12.2%), pedestrian (10.3%)",410,406,488,18,0,0,106,13,0,2549

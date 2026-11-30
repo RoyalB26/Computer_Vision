@@ -191,20 +191,27 @@ class ActionSlotLoss(nn.Module):
             mask_64 = (label['actor'] == 0.0)  # shape: (B, 64), dtype: torch.bool
             B = mask_64.shape[0]
 
-            
-            p1 = mask_64[:, 0:24].reshape(B, 2, 12).transpose(1, 2)
-            p2 = mask_64[:, 24:48].reshape(B, 2, 12).transpose(1, 2)
-            p3 = mask_64[:, 48:64].reshape(B, 2, 8).transpose(1, 2)
-            fg_mask = torch.cat([p1, p2, p3], dim=1)  # shape: (B, 32, 2)
+            if self.num_slots == 32 and self.num_actor_class == 64:
+                p1 = mask_64[:, 0:24].reshape(B, 2, 12).transpose(1, 2)
+                p2 = mask_64[:, 24:48].reshape(B, 2, 12).transpose(1, 2)
+                p3 = mask_64[:, 48:64].reshape(B, 2, 8).transpose(1, 2)
+                fg_mask = torch.cat([p1, p2, p3], dim=1)  # shape: (B, 32, 2)
+                class_idx = fg_mask.all(dim=-1)          # shape: (B, 32), dtype: torch.bool
+            else:
+                class_idx = mask_64[:, :self.num_slots]  # shape: (B, num_slots), dtype: torch.bool
 
-            class_idx = fg_mask.all(dim=-1)     # shape: (B, 32), dtype: torch.bool
             class_idx = class_idx.view(b, self.num_slots, 1, 1, 1).repeat(1, 1, l, h, w)
             class_idx = torch.permute(class_idx, (0, 2, 1, 3, 4))
 
             attn_gt = torch.zeros([b, l, self.num_slots, h, w], dtype=torch.float32, device=action_attn.device)
-            
-            attn_loss = self.obj_bce(action_attn[class_idx], attn_gt[class_idx])
-            bg_attn_loss = self.obj_bce(bg_attn, bg_seg)
+            action_attn_clamped = action_attn.clamp(0.0, 1.0)
+            bg_attn_clamped = bg_attn.clamp(0.0, 1.0)
+
+            if class_idx.any():
+                attn_loss = self.obj_bce(action_attn_clamped[class_idx], attn_gt[class_idx])
+            else:
+                attn_loss = action_attn_clamped.sum() * 0.0
+            bg_attn_loss = self.obj_bce(bg_attn_clamped, bg_seg)
         # background mask only
         elif self.attn_loss_type == 4:
             b, l, n, h, w = attn.shape
@@ -254,31 +261,32 @@ class ActionSlotLoss(nn.Module):
         return loss
 
     def forward(self, pred, label, validate=False):
+        ego_loss = self.ego_loss(pred['ego'], label['ego'])
 
+        pred_actor = pred['actor']
         actor = label['actor']  # shape: (B, 64)
-        B = actor.shape[0]
+        if pred_actor.ndim == 3:
+            # ReduceAllocatedHead: (B, 32, 3)
+            B = actor.shape[0]
+            part1 = actor[:, 0:24].reshape(B, 2, 12).transpose(1, 2)
+            part2 = actor[:, 24:48].reshape(B, 2, 12).transpose(1, 2)
+            part3 = actor[:, 48:64].reshape(B, 2, 8).transpose(1, 2)
+            fg = torch.cat([part1, part2, part3], dim=1)  # shape: (B, 32, 2)
+            targets = torch.where(
+                fg.sum(dim=-1) == 0,
+                2,
+                fg.argmax(dim=-1)
+            ).long()  # shape: (B, 32), dtype: torch.long
+            actor_loss = self.actor_loss_reduce(pred_actor, targets)
+        else:
+            # Allocated_Head: (B, 64)
+            actor_loss = self.actor_loss(pred_actor, actor.float())
 
-        # Gom thành (B, 32, 2)
-        part1 = actor[:, 0:24].reshape(B, 2, 12).transpose(1, 2)
-        part2 = actor[:, 24:48].reshape(B, 2, 12).transpose(1, 2)
-        part3 = actor[:, 48:64].reshape(B, 2, 8).transpose(1, 2)
-        fg = torch.cat([part1, part2, part3], dim=1)  # shape: (B, 32, 2)
+        attention_loss = self.attn_loss(pred['attn'], label, validate)
 
-        # Chuyển thẳng thành index {0, 1, 2} kiểu torch.long:
-        # [1, 0] -> 0 | [0, 1] -> 1 | [0, 0] -> 2
-        targets = torch.where(
-            fg.sum(dim=-1) == 0,
-            2,
-            fg.argmax(dim=-1)
-        ).long()  # shape: (B, 32), dtype: torch.long
-
-
-
-        ego_loss = self.ego_loss(pred['ego'],label['ego'])
-        actor_loss = self.actor_loss_reduce(pred['actor'],targets)
-        attention_loss = self.attn_loss(pred['attn'],label,validate)
-
-        loss = {"loss_ego": 0.5 * ego_loss, "loss_actor": actor_loss} 
+        loss = {"loss_actor": actor_loss}
+        if ego_loss is not None:
+            loss["loss_ego"] = 0.5 * ego_loss
         loss |= attention_loss
 
         return loss

@@ -11,6 +11,7 @@ from model_parts.backbones import X3DBackbone
 from model_parts.heads import Allocated_Head, ReduceAllocatedHead
 from model_parts.slot_attention import SlotAttention
 from model_parts.x3d_baseline import X3D_Baseline
+from model_parts.yolo_injector import SparseYOLOValueInjector
 from model_parts.Mamba.model import Mamba, MambaConfig
 from loss import ActionSlotLoss
 from typing import Dict, List, Optional, Union
@@ -132,7 +133,7 @@ class ActionSlotModel(BaseModel):
         )
 
         # 5. Modular Classification Head
-        self.head = ReduceAllocatedHead(
+        self.head = Allocated_Head(
         in_channel= slot_dim, 
         num_ego_classes= num_ego_class,
         num_actor_classes=num_actor_class,
@@ -146,10 +147,46 @@ class ActionSlotModel(BaseModel):
 
         self.loss_fn = ActionSlotLoss(num_actor_class = num_actor_class, attention_res=(resolution3d[1],resolution3d[2]), bce_pos_weight = 10, num_slots= self.num_slots)
 
-        mambaCfg = MambaConfig(d_model= self.slot_dim, n_layer= 1, d_state= 8, num_slot= 192)
-        self.mamba = Mamba(mambaCfg)
-        self.mamba_grad_scale = float(kwargs.get("mamba_grad_scale", 10.0))
-        self.backbone_grad_scale = float(kwargs.get("backbone_grad_scale", 1.0))
+        self.use_yolo_v_inject = bool(kwargs.get('use_yolo_v_inject', False))
+        if self.use_yolo_v_inject:
+            self.yolo_injector = SparseYOLOValueInjector(
+                slot_dim=self.slot_dim,
+                weights_path=kwargs.get('yolo_weights', 'yolo11n.pt'),
+                keyframe_stride=int(kwargs.get('yolo_keyframe_stride', 4)),
+                proj_dim=int(kwargs.get('yolo_proj_dim', 128)),
+                use_fp16=bool(kwargs.get('yolo_fp16', True)),
+            )
+        else:
+            self.yolo_injector = None
+
+        # mambaCfg = MambaConfig(d_model= self.slot_dim, n_layer= 1, d_state= 8, num_slot= 192)
+        # self.mamba = Mamba(mambaCfg)
+        # self.mamba_grad_scale = float(kwargs.get("mamba_grad_scale", 10.0))
+        # self.backbone_grad_scale = float(kwargs.get("backbone_grad_scale", 1.0))
+
+    def init_weights(self) -> None:
+        """Initialize trainable non-pretrained modules without overwriting pretrained X3D or YOLO weights."""
+        skip_modules = set()
+        if hasattr(self, "backbone") and self.backbone is not None:
+            skip_modules.update(self.backbone.modules())
+        if getattr(self, "yolo_injector", None) is not None:
+            skip_modules.update(self.yolo_injector.yolo_backbone.modules())
+            skip_modules.update(self.yolo_injector.yolo_neck.modules())
+
+        for m in self.modules():
+            if m in skip_modules:
+                continue
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
+                if m.bias is not None:
+                    nn.init.constant_(m.bias, 0)
+            elif isinstance(m, (nn.BatchNorm2d, nn.GroupNorm)):
+                nn.init.constant_(m.weight, 1)
+                nn.init.constant_(m.bias, 0)
+            elif isinstance(m, nn.Linear):
+                nn.init.normal_(m.weight, 0, 0.01)
+                if m.bias is not None:
+                    nn.init.constant_(m.bias, 0)
 
 
     def extract_features(
@@ -158,6 +195,12 @@ class ActionSlotModel(BaseModel):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if isinstance(videos, list):
             videos = torch.stack(videos, dim=0)
+        videos_01 = None
+        if self.yolo_injector is not None:
+            if videos.dtype == torch.uint8:
+                videos_01 = videos.float().div(255.0)
+            else:
+                videos_01 = (videos.float() * 0.225 + 0.45).clamp(0.0, 1.0)
         if videos.dtype == torch.uint8:
             # Chuyển uint8 [0, 255] -> float32 chuẩn hóa (mean=0.45, std=0.225) trên GPU để giảm 4x băng thông CPU->GPU
             videos = videos.float().mul_(1.0 / (255.0 * 0.225)).add_(-0.45 / 0.225)
@@ -181,27 +224,16 @@ class ActionSlotModel(BaseModel):
 
         # 3. Project to slot dimension: (B, T_feat, H_feat, W_feat, slot_dim)
         x = self.conv3d(feats)
-        
-        x = x + build_2d_sincos_position_embedding(new_h, new_w, self.slot_dim, device= x.device, dtype= x.dtype).unsqueeze(2)
-        x = x.permute(0, 2, 3, 4, 1)
-        x = torch.reshape(x, (batch_size, new_seq_len, new_h, new_w, -1))
-        B,T,H,W,dim = x.shape
-        x = x.view(B, T, H*W, dim)
+        x = x.permute(0, 2, 3, 4, 1).contiguous()
 
-        if self.training and x.requires_grad and self.mamba_grad_scale != 1.0:
-            scale = self.mamba_grad_scale
-            x.register_hook(lambda grad: grad / scale)
-
-        x = x + self.mamba(x)
-        if self.training and x.requires_grad and self.mamba_grad_scale != 1.0:
-            scale = self.mamba_grad_scale
-            x.register_hook(lambda grad: grad * scale)
-
-        x = x.view(B, T, H, W, dim)
-        
+        yolo_v_extra = (
+            self.yolo_injector(videos_01, (new_seq_len, new_h, new_w))
+            if self.yolo_injector is not None
+            else None
+        )
 
         # 4. Slot Attention
-        slots, attn_masks = self.slot_attention(x)
+        slots, attn_masks = self.slot_attention(x, v_extra=yolo_v_extra)
 
         # 5. Attention map upsampling back to input frame count
         b, n, _ = attn_masks.shape
@@ -228,9 +260,11 @@ class ActionSlotModel(BaseModel):
     ) -> Tensor:
   
         """
-        pred: shape (B, 32, 3) - raw logits
+        pred: shape (B, 32, 3) - raw logits (or (B, 64) for Allocated_Head)
         return: shape (B, 64) - logits đã hiệu chỉnh theo background, đúng thứ tự gốc
         """
+        if pred.ndim == 2:
+            return pred
         B = pred.shape[0]
         
         # 1. Hiệu chỉnh logits 2 lớp đầu dựa trên lớp background (index 2)

@@ -10,6 +10,7 @@ if project_root not in sys.path:
 
 from BaseModel.core import (
     BaseTrainer,
+    EVALUATORS,
     HOOKS,
     OPTIMIZERS,
     SCHEDULERS,
@@ -231,12 +232,31 @@ def main():
 
     # 14. Start Training or Eval Only
     if args.eval_only:
-        trainer.call_hook("before_train")
-        logger.info("Executing evaluation only...")
-        val_metrics = trainer.val_epoch()
-        trainer.call_hook("after_epoch")
-        trainer.call_hook("after_train")
-        logger.info(f"Final Evaluation Metrics: {val_metrics}")
+        eval_cfg = getattr(cfg, "evaluator", None)
+        if eval_cfg is not None:
+            logger.info(f"Executing centralized component evaluator: {eval_cfg.get('type')}...")
+            eval_dataset = val_loader.dataset if val_loader is not None else train_loader.dataset
+            evaluator = build_from_cfg(
+                dict(eval_cfg),
+                EVALUATORS,
+                default_args={
+                    "model": model,
+                    "dataset": eval_dataset,
+                    "device": device,
+                    "output_dir": os.path.join(work_dir, "eval_components"),
+                    "cfg": cfg.to_dict(),
+                    "weights_path": resume_path,
+                },
+            )
+            eval_results = evaluator.run()
+            logger.info(f"Component Evaluation Complete: {eval_results}")
+        else:
+            trainer.call_hook("before_train")
+            logger.info("Executing evaluation only...")
+            val_metrics = trainer.val_epoch()
+            trainer.call_hook("after_epoch")
+            trainer.call_hook("after_train")
+            logger.info(f"Final Evaluation Metrics: {val_metrics}")
     else:
         trainer.train()
 

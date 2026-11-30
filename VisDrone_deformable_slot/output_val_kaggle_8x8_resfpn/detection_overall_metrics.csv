@@ -1,0 +1,2 @@
+mAP50,mAP50_95,mAP50_tiny,mAP50_95_tiny,mAP50_small,mAP50_95_small,mAP50_95_medium,mAP50_95_large,precision_c25,recall_c25,f1_c25,rec_tiny_c25,rec_small_c25,rec_border_c25,rec_interior_c25,latency_ms
+0.32211,0.15402,0.08679,0.02648,0.1859,0.07363,0.19178,0.10883,0.68864,0.42643,0.5267,0.15091,0.27557,0.40856,0.43141,117.649
