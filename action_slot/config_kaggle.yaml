@@ -93,7 +93,7 @@ optimizer:
 # 4. Learning Rate Scheduler Configuration (Cosine Annealing LR cho 15 epoch finetune)
 lr_scheduler:
   type: "CosineAnnealingLR"
-  T_max: 15
+  T_max: 100
   eta_min: 0.00002
 
 
@@ -132,7 +132,7 @@ hooks:
 
 # 7. Training Engine Configuration
 train_cfg:
-  max_epochs: 15
+  max_epochs: 20
   val_interval: 5                           # Đánh giá validation và tính mAP mỗi 5 epochs
   log_interval: 2500                        # In log tiến trình mỗi 2500 batches
   grad_clip: null                           # Không clip gradient (đồng bộ với D:\v7\Action-slot)
