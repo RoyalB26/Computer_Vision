@@ -20,13 +20,19 @@ model:
   type: "ActionSlotModel"
   num_ego_class: 4
   num_actor_class: 64
-  num_slots: 64
+  num_slots: 20
   slot_dim: 256
   ego_c: 128
   bg_slot: true
   dropout: 0.5
   unfreeze_all: true
-  use_yolo_v_inject: true
+  use_factorized_motion: true
+  motion_loss_weight: 0.5
+  obj_cond_loss_weight: 0.5
+  deconf_cf_weight: 0.1
+  deconf_orth_weight: 0.1
+  deconf_ego_var_weight: 0.2
+  use_yolo_v_inject: false
   yolo_weights: "yolo11n.pt"
   yolo_keyframe_stride: 4
   yolo_proj_dim: 128

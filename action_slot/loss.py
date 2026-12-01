@@ -20,12 +20,29 @@ def inter_and_union(pred, mask, num_class=1, start_class=0):
 
 
 class ActionSlotLoss(nn.Module):
-    def __init__(self, num_actor_class, attention_res=None, bce_pos_weight = 10, num_slots: int= 32, device = None):
+    def __init__(
+        self,
+        num_actor_class,
+        attention_res=None,
+        bce_pos_weight=10,
+        num_slots: int = 32,
+        device=None,
+        motion_loss_weight: float = 0.5,
+        obj_cond_loss_weight: float = 0.5,
+        deconf_cf_weight: float = 0.1,
+        deconf_orth_weight: float = 0.1,
+        deconf_ego_var_weight: float = 0.2,
+    ):
         super(ActionSlotLoss, self).__init__()
         self.num_actor_class = num_actor_class
         self.num_slots = num_slots
         self.attention_res = attention_res
         self.bce_pos_weight = bce_pos_weight
+        self.motion_loss_weight = motion_loss_weight
+        self.obj_cond_loss_weight = obj_cond_loss_weight
+        self.deconf_cf_weight = deconf_cf_weight
+        self.deconf_orth_weight = deconf_orth_weight
+        self.deconf_ego_var_weight = deconf_ego_var_weight
 
         self.bg_mask = True
         self.bg_slot = True
@@ -47,6 +64,9 @@ class ActionSlotLoss(nn.Module):
     def _parse_actor_loss(self):
         pos_weight = torch.ones([self.num_actor_class])*self.bce_pos_weight
         self.bce = nn.BCEWithLogitsLoss(reduction='mean', pos_weight=pos_weight)
+        self.motion_bce = nn.BCEWithLogitsLoss(reduction='mean', pos_weight=torch.ones([20]) * 4.0)
+        self.obj_cond_bce = nn.BCEWithLogitsLoss(reduction='mean')
+        self.cf_bce = nn.BCEWithLogitsLoss(reduction='mean')
 
         weight_matrix = torch.tensor([
             [6.76, 6.34, 1.0],  [8.04, 6.30, 1.0],  [6.43, 16.30, 1.0], [6.52, 5.44, 1.0],
@@ -197,6 +217,10 @@ class ActionSlotLoss(nn.Module):
                 p3 = mask_64[:, 48:64].reshape(B, 2, 8).transpose(1, 2)
                 fg_mask = torch.cat([p1, p2, p3], dim=1)  # shape: (B, 32, 2)
                 class_idx = fg_mask.all(dim=-1)          # shape: (B, 32), dtype: torch.bool
+            elif self.num_slots == 20 and self.num_actor_class == 64:
+                veh_neg = mask_64[:, 0:48].reshape(B, 4, 12).all(dim=1)  # (B, 12)
+                ped_neg = mask_64[:, 48:64].reshape(B, 2, 8).all(dim=1)   # (B, 8)
+                class_idx = torch.cat([veh_neg, ped_neg], dim=1)          # (B, 20)
             else:
                 class_idx = mask_64[:, :self.num_slots]  # shape: (B, num_slots), dtype: torch.bool
 
@@ -260,6 +284,62 @@ class ActionSlotLoss(nn.Module):
         loss = (raw_loss * sample_weights).sum() / sample_weights.sum()
         return loss
 
+    def _factorized_losses(self, aux: dict, actor: Tensor, ego: Tensor) -> dict:
+        """Compute direct motion, conditional object, and context-deconfounding losses."""
+        B = actor.shape[0]
+        y_veh = actor[:, 0:48].reshape(B, 4, 12).transpose(1, 2).float()  # (B, 12, 4)
+        y_ped = actor[:, 48:64].reshape(B, 2, 8).transpose(1, 2).float()   # (B, 8, 2)
+
+        y_mot_veh = (y_veh.max(dim=-1).values > 0.5).float()  # (B, 12)
+        y_mot_ped = (y_ped.max(dim=-1).values > 0.5).float()  # (B, 8)
+        y_motion = torch.cat([y_mot_veh, y_mot_ped], dim=1)   # (B, 20)
+
+        loss_motion = self.motion_bce(aux["motion_logits"], y_motion)
+
+        veh_active = y_mot_veh > 0.5
+        ped_active = y_mot_ped > 0.5
+        obj_terms = []
+        if veh_active.any():
+            obj_terms.append(self.obj_cond_bce(aux["veh_obj_logits"][veh_active], y_veh[veh_active]))
+        if ped_active.any():
+            obj_terms.append(self.obj_cond_bce(aux["ped_obj_logits"][ped_active], y_ped[ped_active]))
+        if obj_terms:
+            loss_obj_cond = sum(obj_terms) / len(obj_terms)
+        else:
+            loss_obj_cond = aux["veh_obj_logits"].sum() * 0.0 + aux["ped_obj_logits"].sum() * 0.0
+
+        loss_deconf_cf = self.cf_bce(aux["bg_cf_logits"], torch.zeros_like(aux["bg_cf_logits"]))
+        loss_deconf_orth = (
+            F.cosine_similarity(
+                aux["motion_slots_deconf"],
+                aux["s_bg_detached"].unsqueeze(1),
+                dim=-1,
+            )
+            .pow(2)
+            .mean()
+        )
+
+        p_mot = torch.sigmoid(aux["motion_logits"])
+        neg_mot = y_motion < 0.5
+        loss_deconf_ego_var = p_mot.sum() * 0.0
+        if B >= 2:
+            diff_ego = ego.unsqueeze(1) != ego.unsqueeze(0)
+            upper = torch.triu(
+                torch.ones((B, B), dtype=torch.bool, device=p_mot.device), diagonal=1
+            )
+            valid = (diff_ego & upper).unsqueeze(-1) & (neg_mot.unsqueeze(1) & neg_mot.unsqueeze(0))
+            if valid.any():
+                sq_diff = (p_mot.unsqueeze(1) - p_mot.unsqueeze(0)).pow(2)
+                loss_deconf_ego_var = sq_diff[valid].mean()
+
+        return {
+            "loss_motion": self.motion_loss_weight * loss_motion,
+            "loss_obj_cond": self.obj_cond_loss_weight * loss_obj_cond,
+            "loss_deconf_cf": self.deconf_cf_weight * loss_deconf_cf,
+            "loss_deconf_orth": self.deconf_orth_weight * loss_deconf_orth,
+            "loss_deconf_ego_var": self.deconf_ego_var_weight * loss_deconf_ego_var,
+        }
+
     def forward(self, pred, label, validate=False):
         ego_loss = self.ego_loss(pred['ego'], label['ego'])
 
@@ -279,7 +359,7 @@ class ActionSlotLoss(nn.Module):
             ).long()  # shape: (B, 32), dtype: torch.long
             actor_loss = self.actor_loss_reduce(pred_actor, targets)
         else:
-            # Allocated_Head: (B, 64)
+            # Allocated_Head / FactorizedMotionObjectHead: (B, 64)
             actor_loss = self.actor_loss(pred_actor, actor.float())
 
         attention_loss = self.attn_loss(pred['attn'], label, validate)
@@ -288,5 +368,9 @@ class ActionSlotLoss(nn.Module):
         if ego_loss is not None:
             loss["loss_ego"] = 0.5 * ego_loss
         loss |= attention_loss
+
+        factorized_aux = pred.get("factorized_aux")
+        if factorized_aux is not None:
+            loss |= self._factorized_losses(factorized_aux, actor, label['ego'])
 
         return loss

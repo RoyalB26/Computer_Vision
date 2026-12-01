@@ -1,0 +1,206 @@
+"""Factorized Motion-Slot and Context-Deconfounded Object Classification Head."""
+from __future__ import annotations
+
+from typing import Dict, Optional, Tuple
+
+import torch
+import torch.nn as nn
+from torch import Tensor
+
+
+class ContextDeconfounder(nn.Module):
+    """Estimate context vector U from (S_bg, ego_x) and project out spurious alignment."""
+
+    def __init__(self, slot_dim: int, ego_dim: int = 128):
+        super().__init__()
+        self.slot_dim = slot_dim
+        self.ego_dim = ego_dim
+        in_dim = slot_dim + max(0, ego_dim)
+        self.proj = nn.Sequential(
+            nn.Linear(in_dim, slot_dim),
+            nn.LayerNorm(slot_dim),
+        )
+        # sigmoid(0) = 0.5 initial projection strength
+        self.gate = nn.Parameter(torch.zeros(1))
+
+    def forward(
+        self,
+        feats: Tensor,
+        s_bg: Tensor,
+        ego_x: Optional[Tensor] = None,
+    ) -> Tuple[Tensor, Tensor]:
+        """Remove gated projection onto U from (B, M, D) features.
+
+        Args:
+            feats: Tensor of shape (B, M, D).
+            s_bg: Background slot tensor of shape (B, D).
+            ego_x: Optional ego feature tensor of shape (B, ego_dim).
+
+        Returns:
+            (deconfounded_feats (B, M, D), context_vector u_ctx (B, D))
+        """
+        if self.ego_dim > 0 and ego_x is not None:
+            ctx_in = torch.cat([s_bg.detach(), ego_x.detach()], dim=-1)
+        elif self.ego_dim > 0:
+            pad = torch.zeros(
+                s_bg.shape[0], self.ego_dim, device=s_bg.device, dtype=s_bg.dtype
+            )
+            ctx_in = torch.cat([s_bg.detach(), pad], dim=-1)
+        else:
+            ctx_in = s_bg.detach()
+
+        u_ctx = self.proj(ctx_in)  # (B, D)
+        u = u_ctx.unsqueeze(1)  # (B, 1, D)
+        denom = u.pow(2).sum(dim=-1, keepdim=True) + 1e-6
+        proj = (feats * u).sum(dim=-1, keepdim=True) / denom * u
+        f_deconf = feats - torch.sigmoid(self.gate) * proj
+        return f_deconf, u_ctx
+
+
+class AttentionGeometryEncoder(nn.Module):
+    """Encode spatiotemporal extent & cardinality cues from each motion slot's attention volume."""
+
+    def __init__(self, out_dim: int = 32):
+        super().__init__()
+        self.mlp = nn.Sequential(
+            nn.Linear(4, out_dim),
+            nn.LayerNorm(out_dim),
+            nn.ReLU(inplace=False),
+        )
+
+    def forward(self, attn_mot_vol: Tensor) -> Tensor:
+        """Compute (B, M, out_dim) geometry descriptors from (B, M, T, H, W) attention."""
+        mass_mean = attn_mot_vol.mean(dim=(2, 3, 4))
+        mass_max = attn_mot_vol.amax(dim=(2, 3, 4))
+        active_area = torch.sigmoid(10.0 * (attn_mot_vol - 0.1)).mean(dim=(2, 3, 4))
+        temporal_span = attn_mot_vol.amax(dim=(3, 4)).mean(dim=2)
+        geom_stats = torch.stack(
+            [mass_mean, mass_max, active_area, temporal_span], dim=-1
+        )  # (B, M, 4)
+        return self.mlp(geom_stats)
+
+
+def _factorized_joint_logit(motion_logit: Tensor, obj_logit: Tensor) -> Tensor:
+    """Exact log-odds corresponding to sigmoid(motion_logit) * sigmoid(obj_logit)."""
+    m_exp = motion_logit.expand_as(obj_logit)
+    return -torch.logsumexp(
+        torch.stack([-m_exp, -obj_logit, -(m_exp + obj_logit)], dim=-1), dim=-1
+    )
+
+
+class FactorizedMotionObjectHead(nn.Module):
+    """Factorized P(O, M) = P(M) * P(O | M, geom) head over 20 shared motion slots."""
+
+    def __init__(
+        self,
+        slot_dim: int = 256,
+        num_ego_classes: int = 4,
+        ego_channel: int = 128,
+        num_veh_motions: int = 12,
+        num_ped_motions: int = 8,
+        geom_dim: int = 32,
+        dropout: float = 0.3,
+    ):
+        super().__init__()
+        self.slot_dim = slot_dim
+        self.num_ego_classes = num_ego_classes
+        self.ego_channel = ego_channel
+        self.num_veh_motions = num_veh_motions
+        self.num_ped_motions = num_ped_motions
+        self.num_motions = num_veh_motions + num_ped_motions
+
+        if self.num_ego_classes > 0:
+            in_ego = ego_channel if ego_channel > 0 else slot_dim
+            self.fc_ego = nn.Sequential(
+                nn.ReLU(inplace=False),
+                nn.Linear(in_ego, num_ego_classes),
+            )
+        else:
+            self.fc_ego = None
+
+        self.deconf_motion = ContextDeconfounder(slot_dim, ego_channel)
+        self.deconf_obj = ContextDeconfounder(slot_dim, ego_channel)
+        self.geom_enc = AttentionGeometryEncoder(geom_dim)
+
+        self.motion_head = nn.Sequential(
+            nn.LayerNorm(slot_dim),
+            nn.Linear(slot_dim, slot_dim // 2),
+            nn.ReLU(inplace=False),
+            nn.Dropout(dropout),
+            nn.Linear(slot_dim // 2, 1),
+        )
+        self.motion_bias = nn.Parameter(torch.zeros(1, self.num_motions))
+
+        in_obj = slot_dim + geom_dim
+        self.veh_obj_head = nn.Sequential(
+            nn.LayerNorm(in_obj),
+            nn.Linear(in_obj, slot_dim),
+            nn.ReLU(inplace=False),
+            nn.Dropout(dropout),
+            nn.Linear(slot_dim, 4),  # [c, c+, b, b+]
+        )
+        self.ped_obj_head = nn.Sequential(
+            nn.LayerNorm(in_obj),
+            nn.Linear(in_obj, slot_dim),
+            nn.ReLU(inplace=False),
+            nn.Dropout(dropout),
+            nn.Linear(slot_dim, 2),  # [p, p+]
+        )
+
+    def forward(
+        self,
+        motion_slots: Tensor,
+        ego_x: Optional[Tensor] = None,
+        s_bg: Optional[Tensor] = None,
+        obj_feats: Optional[Tensor] = None,
+        attn_mot_vol: Optional[Tensor] = None,
+    ) -> Tuple[Optional[Tensor], Tensor, Dict[str, Tensor]]:
+        """Predict ego logits, 64 canonical actor logits, and factorized auxiliary tensors."""
+        bsz, num_m, dim = motion_slots.shape
+        if s_bg is None:
+            s_bg = torch.zeros(bsz, dim, device=motion_slots.device, dtype=motion_slots.dtype)
+        if obj_feats is None:
+            obj_feats = motion_slots
+        if attn_mot_vol is None:
+            attn_mot_vol = torch.zeros(
+                bsz, num_m, 1, 1, 1, device=motion_slots.device, dtype=motion_slots.dtype
+            )
+
+        y_ego = self.fc_ego(ego_x) if self.fc_ego is not None else None
+
+        motion_deconf, _ = self.deconf_motion(motion_slots, s_bg, ego_x)
+        obj_deconf, _ = self.deconf_obj(obj_feats, s_bg, ego_x)
+        geom_feat = self.geom_enc(attn_mot_vol)  # (B, 20, geom_dim)
+
+        motion_logits = self.motion_head(motion_deconf).squeeze(-1) + self.motion_bias  # (B, 20)
+
+        obj_in = torch.cat([obj_deconf, geom_feat], dim=-1)  # (B, 20, D + geom_dim)
+        veh_obj_logits = self.veh_obj_head(obj_in[:, :self.num_veh_motions])  # (B, 12, 4)
+        ped_obj_logits = self.ped_obj_head(obj_in[:, self.num_veh_motions:])  # (B, 8, 2)
+
+        veh_joint = _factorized_joint_logit(
+            motion_logits[:, :self.num_veh_motions].unsqueeze(-1),
+            veh_obj_logits,
+        )  # (B, 12, 4)
+        veh_flat = veh_joint.transpose(1, 2).reshape(bsz, 4 * self.num_veh_motions)  # (B, 48)
+
+        ped_joint = _factorized_joint_logit(
+            motion_logits[:, self.num_veh_motions:].unsqueeze(-1),
+            ped_obj_logits,
+        )  # (B, 8, 2)
+        ped_flat = ped_joint.transpose(1, 2).reshape(bsz, 2 * self.num_ped_motions)  # (B, 16)
+
+        y_actor = torch.cat([veh_flat, ped_flat], dim=1)  # (B, 64)
+
+        s_bg_det = s_bg.detach()
+        bg_cf_logits = self.motion_head(s_bg_det).expand(-1, self.num_motions) + self.motion_bias
+
+        aux = {
+            "motion_logits": motion_logits,
+            "veh_obj_logits": veh_obj_logits,
+            "ped_obj_logits": ped_obj_logits,
+            "bg_cf_logits": bg_cf_logits,
+            "motion_slots_deconf": motion_deconf,
+            "s_bg_detached": s_bg_det,
+        }
+        return y_ego, y_actor, aux

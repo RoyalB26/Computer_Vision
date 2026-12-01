@@ -8,6 +8,7 @@ import torch.nn.functional as F
 import torchvision.ops
 from torch import Tensor
 from model_parts.backbones import X3DBackbone
+from model_parts.factorized_head import FactorizedMotionObjectHead
 from model_parts.heads import Allocated_Head, ReduceAllocatedHead
 from model_parts.slot_attention import SlotAttention
 from model_parts.x3d_baseline import X3D_Baseline
@@ -119,8 +120,26 @@ class ActionSlotModel(BaseModel):
             nn.ReLU(),
         )
 
+        self.use_factorized_motion = bool(kwargs.get('use_factorized_motion', False))
+        self._last_factorized_ctx: Optional[Dict[str, Tensor]] = None
+        if self.use_factorized_motion:
+            self.num_slots = 20
+            bg_slot = True
+
+        # 3b. Position-free appearance projection for attention-conditioned object classification
+        if self.use_factorized_motion:
+            self.conv3d_obj = nn.Sequential(
+                nn.ReLU(),
+                nn.BatchNorm3d(in_c),
+                nn.Conv3d(in_c, self.slot_dim, (1, 1, 1), stride=1),
+                nn.ReLU(),
+            )
+        else:
+            self.conv3d_obj = None
+
         # 4. Slot Attention
         actual_slots = self.num_slots + 1 if bg_slot else self.num_slots
+        allocated_flag = False if self.use_factorized_motion else kwargs.get('allocated_slot', True)
         self.slot_attention = SlotAttention(
             num_slots=actual_slots,
             dim=self.slot_dim,
@@ -128,24 +147,43 @@ class ActionSlotModel(BaseModel):
             input_dim=self.slot_dim,
             resolution=list(resolution3d),
             num_actor_class=num_actor_class,
-            allocated_slot=kwargs.get('allocated_slot', True),
+            allocated_slot=allocated_flag,
             slot_dropout=kwargs.get('slot_dropout', 0.0),
         )
 
         # 5. Modular Classification Head
-        self.head = Allocated_Head(
-        in_channel= slot_dim, 
-        num_ego_classes= num_ego_class,
-        num_actor_classes=num_actor_class,
-        ego_channel= ego_c,
-        num_slots= self.num_slots
-        )
-
-
+        if self.use_factorized_motion:
+            self.head = FactorizedMotionObjectHead(
+                slot_dim=slot_dim,
+                num_ego_classes=num_ego_class,
+                ego_channel=ego_c,
+                num_veh_motions=12,
+                num_ped_motions=8,
+                geom_dim=int(kwargs.get('geom_dim', 32)),
+                dropout=float(kwargs.get('factorized_dropout', 0.3)),
+            )
+        else:
+            self.head = Allocated_Head(
+                in_channel=slot_dim,
+                num_ego_classes=num_ego_class,
+                num_actor_classes=num_actor_class,
+                ego_channel=ego_c,
+                num_slots=self.num_slots,
+            )
 
         self.drop = nn.Dropout(p=dropout)
 
-        self.loss_fn = ActionSlotLoss(num_actor_class = num_actor_class, attention_res=(resolution3d[1],resolution3d[2]), bce_pos_weight = 10, num_slots= self.num_slots)
+        self.loss_fn = ActionSlotLoss(
+            num_actor_class=num_actor_class,
+            attention_res=(resolution3d[1], resolution3d[2]),
+            bce_pos_weight=10,
+            num_slots=self.num_slots,
+            motion_loss_weight=float(kwargs.get('motion_loss_weight', 0.5)),
+            obj_cond_loss_weight=float(kwargs.get('obj_cond_loss_weight', 0.5)),
+            deconf_cf_weight=float(kwargs.get('deconf_cf_weight', 0.1)),
+            deconf_orth_weight=float(kwargs.get('deconf_orth_weight', 0.1)),
+            deconf_ego_var_weight=float(kwargs.get('deconf_ego_var_weight', 0.2)),
+        )
 
         self.use_yolo_v_inject = bool(kwargs.get('use_yolo_v_inject', False))
         if self.use_yolo_v_inject:
@@ -235,6 +273,23 @@ class ActionSlotModel(BaseModel):
         # 4. Slot Attention
         slots, attn_masks = self.slot_attention(x, v_extra=yolo_v_extra)
 
+        if self.use_factorized_motion:
+            motion_slots = slots[:, :self.num_slots]
+            s_bg = slots[:, self.num_slots]
+            x_app = self.conv3d_obj(feats).permute(0, 2, 3, 4, 1).contiguous()
+            x_app_flat = x_app.reshape(batch_size, new_seq_len * new_h * new_w, self.slot_dim)
+            attn_mot_raw = attn_masks[:, :self.num_slots, :]
+            attn_mot_norm = attn_mot_raw / (attn_mot_raw.sum(dim=-1, keepdim=True) + 1e-8)
+            obj_feats = torch.einsum("bmn,bnd->bmd", attn_mot_norm, x_app_flat)
+            attn_mot_vol = attn_mot_raw.reshape(batch_size, self.num_slots, new_seq_len, new_h, new_w)
+            self._last_factorized_ctx = {
+                "s_bg": s_bg,
+                "obj_feats": obj_feats,
+                "attn_mot_vol": attn_mot_vol,
+            }
+        else:
+            self._last_factorized_ctx = None
+
         # 5. Attention map upsampling back to input frame count
         b, n, _ = attn_masks.shape
         attn_masks = attn_masks.view(b * n, 1, new_seq_len, new_h, new_w)
@@ -244,10 +299,14 @@ class ActionSlotModel(BaseModel):
         attn_masks = attn_masks.permute((0, 2, 1, 3, 4))  # (B, T, num_slots, H, W)
 
         # 6. Apply Dropout & Head
-        slots = self.drop(slots)
         if ego_x is not None:
             ego_x = self.drop(ego_x)
 
+        if self.use_factorized_motion:
+            motion_slots = self.drop(motion_slots)
+            return motion_slots, ego_x, attn_masks
+
+        slots = self.drop(slots)
         slots = slots[:, :self.num_actor_class]
 
         return slots, ego_x, attn_masks
@@ -311,29 +370,34 @@ class ActionSlotModel(BaseModel):
         pred['actor'] = self._process_output(pred['actor'])
         return pred
 
+    def _encode_predictions(self, inputs: torch.Tensor) -> Dict[str, Any]:
+        """Extract slot representations and run classification head."""
+        slots, ego_x, attn_masks = self.extract_features(inputs)
+        if self.use_factorized_motion:
+            ctx = self._last_factorized_ctx or {}
+            pred_ego, pred_actor, factorized_aux = self.head(slots, ego_x=ego_x, **ctx)
+            return {
+                "actor": pred_actor,
+                "ego": pred_ego,
+                "attn": attn_masks,
+                "factorized_aux": factorized_aux,
+            }
+        pred_ego, pred_actor = self.head(slots, ego_x=ego_x)
+        return {
+            "actor": pred_actor,
+            "ego": pred_ego,
+            "attn": attn_masks,
+        }
+
     def forward_train(
         self,
         inputs: torch.Tensor,
         targets: Optional[List[Dict[str, Any]]] = None,
         **kwargs,
     ) -> Dict[str, torch.Tensor]:
-        # print(inputs[0]['videos'].shape)
-        # print(inputs["bg_seg"].shape)
-        # print(targets['ego'].shape)
-        # print(targets['actor'].shape)
         """Tính toán Detection Loss trong quá trình huấn luyện với FPN và Deformable Sampling Loss."""
-        slots, ego_x, attn_masks = self.extract_features(inputs)
-
-        pred_ego, pred_actor = self.head(slots, ego_x=ego_x)
-
-        pred = {
-            "actor": pred_actor,
-            "ego": pred_ego,
-            "attn": attn_masks,
-        }
-
+        pred = self._encode_predictions(inputs)
         return self._compute_losses(pred, targets)
-    
 
     def predict(
         self,
@@ -341,16 +405,7 @@ class ActionSlotModel(BaseModel):
         **kwargs,
     ) -> List[Dict[str, torch.Tensor]]:
         """Dự đoán bounding box, class label và confidence score khi suy luận / đánh giá."""
-        
-        slots, ego_x, attn_masks = self.extract_features(inputs)
-        pred_ego, pred_actor = self.head(slots, ego_x=ego_x)
-
-        pred = {
-            "actor": pred_actor,
-            "ego": pred_ego,
-            "attn": attn_masks,
-        }
-
+        pred = self._encode_predictions(inputs)
         return self._post_process(pred)
 
     def forward_val(
@@ -360,14 +415,7 @@ class ActionSlotModel(BaseModel):
         **kwargs,
     ) -> Dict[str, Any]:
         """Validation forward pass: tính validation losses và trích xuất preds phục vụ tính mAP."""
-        slots, ego_x, attn_masks = self.extract_features(inputs)
-        pred_ego, pred_actor = self.head(slots, ego_x=ego_x)
-
-        pred = {
-            "actor": pred_actor,
-            "ego": pred_ego,
-            "attn": attn_masks,
-        }
+        pred = self._encode_predictions(inputs)
 
         output = {}
         if targets is not None:
