@@ -187,6 +187,7 @@ class ActionSlotModel(BaseModel):
         )
 
         self.use_yolo_v_inject = bool(kwargs.get('use_yolo_v_inject', False))
+        self.use_gpu_augment = bool(kwargs.get('use_gpu_augment', False))
         if self.use_yolo_v_inject:
             self.yolo_injector = SparseYOLOValueInjector(
                 slot_dim=self.slot_dim,
@@ -228,19 +229,76 @@ class ActionSlotModel(BaseModel):
                     nn.init.constant_(m.bias, 0)
 
 
+    @torch.no_grad()
+    def _augment_on_gpu(self, videos_01: Tensor) -> Tensor:
+        """Apply temporally consistent, geometry-preserving augmentation on GPU for (B, T, C, H, W) in [0, 1]."""
+        bsz, _, ch, h, w = videos_01.shape
+        dev = videos_01.device
+        dtype = videos_01.dtype
+        x = videos_01.clone()
+
+        do_cj = torch.rand(bsz, 1, 1, 1, 1, device=dev) < 0.8
+        b_scale = torch.where(
+            do_cj,
+            torch.empty(bsz, 1, 1, 1, 1, device=dev, dtype=dtype).uniform_(0.7, 1.3),
+            torch.ones(bsz, 1, 1, 1, 1, device=dev, dtype=dtype),
+        )
+        x.mul_(b_scale)
+
+        c_scale = torch.where(
+            do_cj,
+            torch.empty(bsz, 1, 1, 1, 1, device=dev, dtype=dtype).uniform_(0.7, 1.3),
+            torch.ones(bsz, 1, 1, 1, 1, device=dev, dtype=dtype),
+        )
+        mean = x.mean(dim=(-2, -1), keepdim=True)
+        x = (x - mean) * c_scale + mean
+
+        if ch == 3:
+            s_scale = torch.where(
+                do_cj,
+                torch.empty(bsz, 1, 1, 1, 1, device=dev, dtype=dtype).uniform_(0.7, 1.3),
+                torch.ones(bsz, 1, 1, 1, 1, device=dev, dtype=dtype),
+            )
+            gray = 0.299 * x[:, :, 0:1] + 0.587 * x[:, :, 1:2] + 0.114 * x[:, :, 2:3]
+            x = (x - gray) * s_scale + gray
+
+            do_gray = torch.rand(bsz, 1, 1, 1, 1, device=dev) < 0.1
+            if do_gray.any():
+                gray2 = 0.299 * x[:, :, 0:1] + 0.587 * x[:, :, 1:2] + 0.114 * x[:, :, 2:3]
+                x = torch.where(do_gray, gray2.expand_as(x), x)
+
+        x.clamp_(0.0, 1.0)
+
+        area = h * w
+        for b in range(bsz):
+            if torch.rand((), device=dev).item() < 0.25:
+                target_area = (0.02 + 0.06 * torch.rand((), device=dev).item()) * area
+                aspect = 0.5 + 1.5 * torch.rand((), device=dev).item()
+                eh = min(h, max(1, int(round(math.sqrt(target_area * aspect)))))
+                ew = min(w, max(1, int(round(math.sqrt(target_area / aspect)))))
+                top = int(torch.randint(0, max(1, h - eh + 1), (1,), device=dev).item())
+                left = int(torch.randint(0, max(1, w - ew + 1), (1,), device=dev).item())
+                x[b, :, :, top:top + eh, left:left + ew] = 0.45
+
+        return x
+
     def extract_features(
         self,
         videos: Union[List[torch.Tensor], torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if isinstance(videos, list):
             videos = torch.stack(videos, dim=0)
+        need_01 = (self.yolo_injector is not None) or (self.training and self.use_gpu_augment)
         videos_01 = None
-        if self.yolo_injector is not None:
+        if need_01:
             if videos.dtype == torch.uint8:
-                videos_01 = videos.float().div(255.0)
+                videos_01 = videos.float().div_(255.0)
             else:
-                videos_01 = (videos.float() * 0.225 + 0.45).clamp(0.0, 1.0)
-        if videos.dtype == torch.uint8:
+                videos_01 = (videos.float() * 0.225 + 0.45).clamp_(0.0, 1.0)
+            if self.training and self.use_gpu_augment:
+                videos_01 = self._augment_on_gpu(videos_01)
+            videos = (videos_01 - 0.45) / 0.225
+        elif videos.dtype == torch.uint8:
             # Chuyển uint8 [0, 255] -> float32 chuẩn hóa (mean=0.45, std=0.225) trên GPU để giảm 4x băng thông CPU->GPU
             videos = videos.float().mul_(1.0 / (255.0 * 0.225)).add_(-0.45 / 0.225)
         videos = videos.permute(0, 2, 1, 3, 4)

@@ -44,7 +44,7 @@ def get_device(device_str: Optional[str] = None) -> torch.device:
 def to_device(data: Any, device: torch.device) -> Any:
     """Move data recursively to the target device."""
     if isinstance(data, torch.Tensor):
-        return data.to(device)
+        return data.to(device, non_blocking=True)
     elif isinstance(data, dict):
         return {k: to_device(v, device) for k, v in data.items()}
     elif isinstance(data, (list, tuple)):

@@ -6,6 +6,7 @@ root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import pickle
@@ -71,12 +72,15 @@ class ACTION_SLOT_LMDBDataset(BaseDataset):
         test_mode: bool = False,
         lmdb_readahead: Optional[bool] = None,
         fast_decode: bool = True,
+        decode_threads: int = 4,
         **kwargs,
     ):
         self.split = split.lower()
         # None = tự động (bật readahead cho ổ mạng/FUSE, tắt cho ổ cục bộ)
         self.lmdb_readahead = lmdb_readahead
         self.fast_decode = fast_decode
+        self.decode_threads = max(1, int(decode_threads))
+        self._decode_pool: Optional[ThreadPoolExecutor] = None
         self.seed = int(seed)
         self.sequence_len = sequence_len
         self.mask_every_frame = mask_every_frame
@@ -713,34 +717,51 @@ class ACTION_SLOT_LMDBDataset(BaseDataset):
 
     @staticmethod
     def _fetch_samples_by_keys(env, keys: List[str]) -> List[Any]:
-        """Fetch and unpickle exact keys from LMDB in a single read transaction."""
+        """Fetch and unpickle exact keys from LMDB in a single zero-copy read transaction."""
         results = []
-        with env.begin() as txn:
+        with env.begin(buffers=True) as txn:
             for k in keys:
                 val = txn.get(k.encode("utf-8"))
                 if val is not None:
                     results.append(pickle.loads(val))
         return results
 
+    def _get_decode_pool(self) -> Optional[ThreadPoolExecutor]:
+        if self.decode_threads <= 1:
+            return None
+        if self._decode_pool is None:
+            self._decode_pool = ThreadPoolExecutor(max_workers=self.decode_threads)
+        return self._decode_pool
+
     def _decode_rgb_frames_cv2(
         self, videos: List[Dict[str, Any]], target_hw: Tuple[int, int] = (256, 768)
     ) -> torch.Tensor:
-        """Giải mã trực tiếp các JPEG bytes sang uint8 Tensor (T, 3, H, W) bằng OpenCV/libjpeg-turbo DCT 1/2."""
+        """Giải mã trực tiếp các JPEG bytes sang uint8 Tensor (T, 3, H, W) bằng OpenCV/libjpeg-turbo DCT 1/2 song song."""
         target_h, target_w = target_hw
         n = min(len(videos), self.sequence_len)
         arr = np.empty((self.sequence_len, target_h, target_w, 3), dtype=np.uint8)
-        for i in range(n):
-            buf = np.frombuffer(videos[i]["image"], dtype=np.uint8)
+
+        def _decode_one(i: int) -> None:
+            raw = videos[i]["image"]
+            buf = np.frombuffer(raw, dtype=np.uint8)
             mat = cv2.imdecode(buf, cv2.IMREAD_REDUCED_COLOR_2)
             if mat is None or mat.shape[0] < target_h or mat.shape[1] < target_w:
                 mat = cv2.imdecode(buf, cv2.IMREAD_COLOR)
             if mat is None:
-                pil_img = Image.open(io.BytesIO(videos[i]["image"])).convert("RGB").resize((target_w, target_h), Image.BILINEAR)
+                pil_img = Image.open(io.BytesIO(raw)).convert("RGB").resize((target_w, target_h), Image.BILINEAR)
                 arr[i] = np.asarray(pil_img, dtype=np.uint8)
-                continue
+                return
             if mat.shape[0] != target_h or mat.shape[1] != target_w:
                 mat = cv2.resize(mat, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
             cv2.cvtColor(mat, cv2.COLOR_BGR2RGB, dst=arr[i])
+
+        pool = self._get_decode_pool() if n >= 4 else None
+        if pool is not None:
+            list(pool.map(_decode_one, range(n)))
+        else:
+            for i in range(n):
+                _decode_one(i)
+
         for i in range(n, self.sequence_len):
             arr[i] = arr[n - 1]
         return torch.from_numpy(arr).permute(0, 3, 1, 2).contiguous()
@@ -867,13 +888,15 @@ class ACTION_SLOT_LMDBDataset(BaseDataset):
         return obj_masks
 
     def __getstate__(self):
-        """Clear unpicklable LMDB environments for DataLoader multiprocessing."""
+        """Clear unpicklable LMDB environments and thread pools for DataLoader multiprocessing."""
         state = self.__dict__.copy()
         state["env_cache"] = {}
+        state["_decode_pool"] = None
         return state
 
     def __setstate__(self, state):
         """Restore dataset state in worker processes."""
         self.__dict__.update(state)
         self.env_cache = {}
+        self._decode_pool = None
         self._clip_rng = random.Random(self.seed)
