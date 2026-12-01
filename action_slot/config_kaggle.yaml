@@ -94,7 +94,7 @@ optimizer:
 # 4. Learning Rate Scheduler Configuration (Cosine Annealing LR)
 lr_scheduler:
   type: "CosineAnnealingLR"
-  T_max: 20
+  T_max: 100
   eta_min: 0.00001
 
 
@@ -138,4 +138,4 @@ train_cfg:
   log_interval: 2500                        # In log tiến trình mỗi 2500 batches
   grad_clip: null                           # Không clip gradient (đồng bộ với D:\v7\Action-slot)
   use_amp: false                            # Chạy FP32 chính xác cao
-  accumulate: 3                             # Tích lũy gradient (8 * 3 = 24 samples tương đương batch_size=24 của v7)
+  accumulate: 1                             # Tích lũy gradient (8 * 3 = 24 samples tương đương batch_size=24 của v7)
