@@ -25,9 +25,7 @@ model:
   bg_slot: true
   dropout: 0.5
   factorized_dropout: 0.5
-  unfreeze_all: false
-  finetune_last_n_stages: 2
-  freeze_bn: true
+  unfreeze_all: true
   use_factorized_motion: true
   use_gpu_augment: true
   shared_motion_head: false
