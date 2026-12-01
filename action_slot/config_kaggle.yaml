@@ -132,7 +132,7 @@ hooks:
 
 # 7. Training Engine Configuration
 train_cfg:
-  max_epochs: 20
+  max_epochs: 100
   val_interval: 5                           # Đánh giá validation và tính mAP mỗi 5 epochs
   log_interval: 2500                        # In log tiến trình mỗi 2500 batches
   grad_clip: null                           # Không clip gradient (đồng bộ với D:\v7\Action-slot)
