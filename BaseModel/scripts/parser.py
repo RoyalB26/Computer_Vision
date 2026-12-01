@@ -26,6 +26,12 @@ def parse_args(description: str = "Computer Vision Pipeline") -> argparse.Namesp
         help="Path to checkpoint file (.pth) to resume training from.",
     )
     parser.add_argument(
+        "--finetune",
+        type=str,
+        default=None,
+        help="Path to checkpoint file (.pth) to load matching weights from (fresh optimizer, scheduler, and epoch 0).",
+    )
+    parser.add_argument(
         "--device",
         type=str,
         default=None,

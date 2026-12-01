@@ -4,7 +4,8 @@ work_dir: "./work_dirs/action_slot"
 device: "cuda"  
 seed: 42
 tqdm: true
-accumulate: 2
+accumulate: 1
+# load_from: "/kaggle/input/.../epoch_14.pth"  # Hoặc truyền --finetune <path> qua CLI (load weights-only, reset optimizer & LR)
 
 custom_imports:
   - "action_slot.model"
@@ -83,17 +84,17 @@ data:
     persistent_workers: true
     pin_memory: true
     num_samples: 128
-# 3. Optimizer Configuration (đồng bộ với D:\v7\Action-slot: lr=5e-4, wd=0.07)
+# 3. Optimizer Configuration (finetune từ checkpoint đã warm-up với full backbone unfrozen)
 optimizer:
   type: "AdamW"
-  lr: 0.0005
+  lr: 0.00025
   weight_decay: 0.07
 
-# 4. Learning Rate Scheduler Configuration (Cosine Annealing LR)
+# 4. Learning Rate Scheduler Configuration (Cosine Annealing LR cho 15 epoch finetune)
 lr_scheduler:
   type: "CosineAnnealingLR"
-  T_max: 100
-  eta_min: 0.00001
+  T_max: 15
+  eta_min: 0.00002
 
 
 # 5. Evaluation Metrics Configuration
@@ -131,9 +132,9 @@ hooks:
 
 # 7. Training Engine Configuration
 train_cfg:
-  max_epochs: 20
-  val_interval: 10                           # Đánh giá validation và tính mAP mỗi 10 epochs
+  max_epochs: 15
+  val_interval: 5                           # Đánh giá validation và tính mAP mỗi 5 epochs
   log_interval: 2500                        # In log tiến trình mỗi 2500 batches
   grad_clip: null                           # Không clip gradient (đồng bộ với D:\v7\Action-slot)
   use_amp: false                            # Chạy FP32 chính xác cao
-  accumulate: 1                             # Tích lũy gradient (8 * 3 = 24 samples tương đương batch_size=24 của v7)
+  accumulate: 1                             # 8 * 2 GPU * 1 = 16 effective batch size (gấp 3x số step/epoch so với v2)

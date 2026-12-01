@@ -225,10 +225,17 @@ def main():
             hook_inst = build_from_cfg(hook_cfg, HOOKS)
             trainer.register_hook(hook_inst)
 
-    # 13. Resume from checkpoint if specified
+    # 13. Resume or Finetune from checkpoint if specified
     resume_path = args.resume or getattr(cfg, "resume_from", None)
+    finetune_path = args.finetune or getattr(cfg, "load_from", None)
+    if resume_path and finetune_path:
+        raise ValueError(
+            "Cannot specify both --resume/resume_from and --finetune/load_from at the same time."
+        )
     if resume_path:
         trainer.resume(resume_path)
+    elif finetune_path:
+        trainer.finetune(finetune_path)
 
     # 14. Start Training or Eval Only
     if args.eval_only:
@@ -245,7 +252,7 @@ def main():
                     "device": device,
                     "output_dir": os.path.join(work_dir, "eval_components"),
                     "cfg": cfg.to_dict(),
-                    "weights_path": resume_path,
+                    "weights_path": resume_path or finetune_path,
                 },
             )
             eval_results = evaluator.run()
