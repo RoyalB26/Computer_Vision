@@ -171,14 +171,80 @@ Tương ứng với nhóm chẩn đoán xung đột gradient & FiLM ON/OFF ablat
 
 ## 6. Kiểm chứng Giả định Nhân quả & Bất biến Hình học (M1–M7)
 
-Các chỉ số dùng **trực tiếp bộ GT hiện tại** (`actor` 64 chiều, `ego` 4 lớp, `bg_seg`) để kiểm chứng giả định phân rã $P(O, M) = P(O) \cdot P(M \mid O, U)$ với $O \leftarrow U \rightarrow M$ và tính bất biến hình học của quỹ đạo chuyển động $M$ qua các loại đối tượng $O$.
+Các chỉ số dùng **trực tiếp bộ GT hiện tại** (`actor` 64 chiều, `ego` 4 lớp, `bg_seg`) để kiểm chứng giả định phân rã $P(O, M) = P(O) \cdot P(M \mid O, U)$ với $O \leftarrow U \rightarrow M$ và tính bất biến hình học của quỹ đạo chuyển động $M$ qua các loại đối tượng $O$. Hỗ trợ đánh giá cả mô hình 64 slots (`Allocated_Head`) lẫn mô hình 20 Motion Slots (`FactorizedMotionObjectHead`).
+
+### 6.1. M1 — Phân phối Nhãn GT & Confounder $U$ *(Không phụ thuộc mô hình)*
 
 | Chỉ số | Công thức | Ý nghĩa | Khoảng giá trị & Mốc tốt |
 |---|---|---|---|
-| **`M1: MI(O;M) & CMI(O;M\|U)`** | $I(O;M)$ vs $I(O;M \mid U)$ với $U \in \{\text{ego}, \text{fg\_bin}\}$; kèm $\text{JS}(P(M \mid O_a) \| P(M \mid O_b))$ | Đo độ lệch phân phối biên $P(O)$, độ giống nhau của phân phối quỹ đạo $P(M \mid O)$ giữa các loại object, và mức độ phụ thuộc vào confounder $U$ ngay trên dữ liệu GT. | $I(O;M) \ge 0$ (bits), $\text{JS} \in [0, 1]$. $\text{JS}$ nhỏ chứng tỏ hình học $P(M \mid O)$ gần nhau giữa các object. |
-| **`M2: SameTraj-AttnSim`** | $\cos(\bar{A}_{o_1,m}, \bar{A}_{o_2,m})$ và Soft-IoU $\frac{\sum \min}{\sum \max}$ với $\bar{A}_{o,m} = \mathbb{E}[A_{o,m} \mid y_{o,m}=1]$ | So sánh bản đồ attention không-thời gian trung bình giữa **cùng quỹ đạo khác object** (`SameTraj_DiffCard`, `SameTraj_DiffType`) vs **khác quỹ đạo** (`DiffTraj_SameObj`). | `cos ∈ [0, 1]`, `Soft-IoU ∈ [0, 1]`. `SameTraj ≫ DiffTraj` (vd `0.81–0.84` vs `0.62`) xác nhận tính bất biến hình học của quỹ đạo $M$. |
-| **`M3: Cross-Object Motion Probe`** | Linear probe (LogisticRegression) train phân loại quỹ đạo $M$ chỉ trên một loại object (vd `c`) rồi test zero-shot trên loại khác (vd `b`, `c+`, `b+`) trên `attn_pooled_conv3d` và `slot_features` | Đo trực tiếp mức độ **bất biến hình học của biểu diễn motion** trước và sau `SlotAttention`. | `Top-1 Acc ∈ [0, 1]` (so với random `1/12 = 8.3%` xe, `1/8 = 12.5%` người). Nếu `conv3d` cao nhưng `slot_features` tụt về random → `SlotAttention` đang làm hỏng tính bất biến `O ↔ M`. |
-| **`M4: Motion-mAP@20 vs Joint-mAP@64`** | $Y_m = \max_o y_{o,m}$, $\hat{P}_m = \max_o \hat{p}_{o,m}$ (hoặc noisy-or); tách lỗi $\arg\max_o \hat{p}_{o,m}$ khi $Y_m=1$ thành `cardinality_swap` (`c↔c+`, `b↔b+`) và `type_swap` (`c↔b`) | Tách bạch xem mô hình đang mất điểm vì **không bắt được quỹ đạo `M`** hay vì **nhầm đối tượng `O` (đặc biệt đếm số lượng `+`)** khi gộp 64 slot. | `Motion-mAP@20 ∈ [0, 1]`. Chênh lệch `Motion-mAP@20 - Joint-mAP@64` càng lớn càng chứng tỏ nút thắt nằm ở nhận diện/đếm `O`. |
-| **`M5: Query Factorization Score`** | Phân rã ANOVA 2 chiều trên $Q_{\text{veh}} \in \mathbb{R}^{4 \times 12 \times d}$ thành hiệu ứng chính `object`, `motion`, và phần dư `interaction` | Kiểm tra xem các query học được trong `SlotAttention` đang tự tách theo trục `object` / `motion` hay bị trộn lẫn (entangled). | Tổng = `100%`. Tỷ lệ `interaction` càng thấp càng ít trộn lẫn; `motion` cao phản ánh các query tự gom theo quỹ đạo. |
-| **`M6: U-Conditioned FA Gap`** | $\max_u \mathbb{E}[\hat{p}_{o,m} \mid y_{o,m}=0, U=u] - \min_u \mathbb{E}[\hat{p}_{o,m} \mid y_{o,m}=0, U=u]$ | Đo mức độ **báo động giả** trên mẫu âm tính ($y=0$) biến thiên khi đổi trạng thái confounder $U \in \{\text{ego}, \text{fg\_bin}\}$. | `gap ∈ [0, 1]`. Càng **thấp** càng tốt (`< 0.03`); `gap` cao chứng tỏ mô hình dùng bối cảnh $U$ làm đường tắt gây FP. |
-| **`M7: BG-Slot & Ego-Feat Probes`** | 5-fold CV `LogisticRegression` từ `S_bg` (slot 65) và `ego_x` ($128\text{d}$) dự đoán `ego`, 6 nhóm `O`, và 20 quỹ đạo `M` | Định lượng lượng thông tin về `O` và `M` đang rò rỉ trong biểu diễn bối cảnh nền `S_bg` và nhánh `ego_x`. | `ROC-AUC ∈ [0.5, 1]`, `AP ∈ [0, 1]`. Nếu `AUC/AP` vượt xa tỷ lệ nền (`prevalence`), bối cảnh $U$ đang chi phối mạnh cả `O` lẫn `M`. |
+| **`P(O)`** | $\frac{\sum_{i,m} y_{i,o,m}}{\sum_{i,o',m} y_{i,o',m}}$ (tính riêng cho họ xe `{c, c+, b, b+}` và người `{p, p+}`) | Đo mức mất cân bằng tần suất xuất hiện giữa các loại đối tượng trong tập dữ liệu TACO. | **`[0, 1]`**, tổng $= 1$. Trên TACO val: `c` (`36.9%`) gấp >2× `b` (`17.3%`), `p` (`68.4%`) gấp >2× `p+` (`31.6%`). |
+| **`JS_div_M_given_O_bits`** | $\operatorname{JS}\big(P(M \mid O=o_1) \,\|\, P(M \mid O=o_2)\big) = \frac{1}{2} D_{\text{KL}}(P_1 \| \bar{P}) + \frac{1}{2} D_{\text{KL}}(P_2 \| \bar{P})$ (cơ số 2) | Đo độ khác biệt của phân phối quỹ đạo $M$ giữa hai loại đối tượng (vd `c vs b`, `c+ vs b+`, `p vs p+`). | **`[0, 1]`** (bits). Càng gần `0` (vd `< 0.05`) chứng tỏ các đối tượng cùng chia sẻ phân phối quỹ đạo hình học tương đồng. |
+| **`MI_O_M_bits` / `NMI_O_M`** | $I(O; M) = H(O) + H(M) - H(O, M)$, $\text{NMI} = \frac{I(O; M)}{\sqrt{H(O)H(M)}}$ | Đo độ phụ thuộc biên (marginal dependence) giữa loại đối tượng $O$ và quỹ đạo $M$ trên GT. | $I(O;M) \ge 0$ (bits), $\text{NMI} \in [0, 1]$. Giá trị nhỏ (`< 0.10`) cho thấy $O$ và $M$ gần như ít phụ thuộc trên toàn cục. |
+| **`CMI_O_M_given_U_bits` / `CNMI`** | $I(O; M \mid U) = \sum_u P(U=u)\, I(O; M \mid U=u)$, với $U \in \{\text{ego}, \text{fg\_bin}, (\text{ego}, \text{fg\_bin})\}$ | Kiểm tra confounder $U$: nếu $I(O; M \mid U) \ll I(O; M)$ thì $U$ giải thích mối liên hệ giả $O \leftarrow U \rightarrow M$; nếu $I(O;M \mid U)$ tăng thì tương quan $O\text{–}M$ phụ thuộc ngữ cảnh $U$. | $\text{CMI} \ge 0$ (bits), $\text{CNMI} \in [0, 1]$. Lưu ý chia tầng quá mịn trên mẫu nhỏ có thể gây sai số hữu hạn mẫu dương. |
+
+### 6.2. M2 — Tính Bất biến Hình học trên Bản đồ Attention
+
+Với mỗi lớp $(o, m)$ có số mẫu dương $\ge 3$, tính bản đồ không-thời gian trung bình $\bar{A}_{o,m} = \mathbb{E}[A_{o,m} \mid y_{o,m}=1] \in \mathbb{R}^{16 \times 8 \times 24}$ rồi đo bằng Cosine Similarity $\cos(a, b) = \frac{\langle a, b\rangle}{\|a\|_2 \|b\|_2}$ và Soft-IoU $\frac{\sum \min(a,b)}{\sum \max(a,b)}$.
+
+| Chỉ số | Công thức | Ý nghĩa | Khoảng giá trị & Mốc tốt |
+|---|---|---|---|
+| **`SameTraj_DiffCard`** (`cos` / `soft_iou`) | Trung bình trên các cặp $(o_1, m)$ vs $(o_2, m)$ cùng quỹ đạo, khác số lượng (`c↔c+`, `b↔b+`, `p↔p+`) | Kiểm tra xem bản đồ attention khi có **1 đối tượng vs nhóm** trên cùng quỹ đạo có định vị cùng hành lang không-thời gian không. | **`[0, 1]`**. Càng cao càng tốt (`cos > 0.85` là rất tốt). |
+| **`SameTraj_DiffType`** (`cos` / `soft_iou`) | Trung bình trên các cặp $(o_1, m)$ vs $(o_2, m)$ cùng quỹ đạo, khác loại xe (`c↔b`, `c+↔b+`, `c↔b+`, `c+↔b`) | Đo trực tiếp tính **bất biến hình học của quỹ đạo $M$** bất kể đối tượng là ô tô hay xe 2 bánh. | **`[0, 1]`**. Lý tưởng `cos > 0.80` (Factorized đạt `0.954`). |
+| **`DiffTraj_SameObj`** (`cos` / `soft_iou`) | Trung bình trên các cặp $(o, m_1)$ vs $(o, m_2)$ ($m_1 \neq m_2$) cùng loại đối tượng | Mốc đối chứng: hai quỹ đạo *khác nhau* của *cùng loại đối tượng* khác nhau bao nhiêu trên bản đồ attention. | **`[0, 1]`**. Bắt buộc phải nhỏ hơn rõ rệt so với `SameTraj_*` (`SameTraj ≫ DiffTraj`). |
+| **`DiffTraj_DiffObj_SameFam`** | Trung bình trên các cặp $o_1 \neq o_2$, $m_1 \neq m_2$ trong cùng họ (xe với xe, hoặc người với người) | Mốc đối chứng nền giữa các cặp khác cả loại đối tượng lẫn quỹ đạo trong cùng họ. | **`[0, 1]`**. Thường nhỏ hơn `DiffTraj_SameObj`. |
+| **`CrossFamily_VehVsPed`** | Trung bình trên mọi cặp giữa họ xe `{c, c+, b, b+}` và họ người `{p, p+}` | Kiểm tra độ tách biệt giữa hai miền quỹ đạo lòng đường (`Z`) và vạch sang đường (`C`). | **`[0, 1]`**. Thấp nhất trong 5 nhóm (`~0.50` `cos` ở baseline). |
+
+### 6.3. M3 — Zero-Shot Cross-Object Motion Transfer Probe
+
+Đóng băng mô hình, huấn luyện bộ phân loại tuyến tính `LogisticRegression` phân loại **12 quỹ đạo xe** (hoặc **8 quỹ đạo người**) chỉ dùng mẫu dương của một loại đối tượng nguồn $O_{\text{src}}$, sau đó **test zero-shot** trên loại đối tượng đích $O_{\text{tgt}}$ (`c→c+`, `c→b`, `c→b+`, `c+→b+`, `c_all↔b_all`, `p↔p+`).
+
+| Chỉ số | Công thức | Ý nghĩa | Khoảng giá trị & Mốc tốt |
+|---|---|---|---|
+| **`Transfer Acc / F1 (attn_pooled_conv3d)`** | `Top-1 Acc` & `Macro-F1` trên đặc trưng backbone $\sum_n \tilde{A}_{m,n} X_{\text{mot}}[n]$ | Đo mức độ bất biến hình học của biểu diễn chuyển động ngay tại đầu ra X3D + định vị attention (trước `SlotAttention`). | **`[0, 1]`**. Mốc ngẫu nhiên: `0.0833` (xe), `0.125` (người); càng vượt xa mức majority (`~0.13–0.20`) càng tốt (`> 0.35–0.75`). |
+| **`Transfer Acc / F1 (slot_features)`** | `Top-1 Acc` & `Macro-F1` trên đầu ra `SlotAttention` (`slots_64` hoặc `motion_slots_deconf`) | Kiểm tra xem `SlotAttention` có giữ được tính bất biến chuyển động giữa `car` và `bike` hay trộn lẫn đặc tính object làm hỏng transfer. | **`[0, 1]`**. Càng cao càng tốt; nếu `c→b` vượt `> 0.70` (Factorized đạt `0.846`) là biểu diễn cực sạch. |
+| **`Transfer Acc / F1 (conv3d_obj_features)`** | `Top-1 Acc` & `Macro-F1` trên `obj_feats` (nhánh `conv3d_obj` không PE, chỉ áp dụng cho Factorized Head) | Kiểm tra mức thông tin quỹ đạo còn sót trong nhánh ngoại hình đối tượng (để đánh giá độ tách biệt hai nhánh $O$ và $M$). | **`[0, 1]`**. |
+| **`Transfer Drop (conv3d → slot)`** | $\text{Acc}_{\text{conv3d}} - \text{Acc}_{\text{slot\_features}}$ (đặc biệt trên `c→b`, `c_all→b_all`) | Định lượng mức độ phá hủy tính bất biến do các slot cạnh tranh nhau gây ra. | **`[-1, +1]`**. Dương lớn (`+0.20`) = `SlotAttention` đang phá hỏng bất biến (baseline); **`≤ 0`** = `SlotAttention` khuếch đại tính bất biến (Factorized). |
+
+### 6.4. M4 — Phân rã Lỗi Motion vs. Object
+
+| Chỉ số | Công thức | Ý nghĩa | Khoảng giá trị & Mốc tốt |
+|---|---|---|---|
+| **`joint_mAP_64`** | $\frac{1}{64}\sum_{k=0}^{63} \text{AP}(y_k, \hat{p}_k)$ | Hiệu năng gộp 64 lớp $(O, M)$ chuẩn TACO. | **`[0, 1]`**. Càng cao càng tốt. |
+| **`motion_mAP_20` (`maxpool` / `noisyor`)** | $Y_m = \max_o y_{o,m}$; $\hat{P}_m^{\max} = \max_o \hat{p}_{o,m}$ hoặc $1 - \prod_o (1 - \hat{p}_{o,m})$ | Đánh giá khả năng **chỉ nhận dạng đúng quỹ đạo $M$** (20 lớp: `12 veh + 8 ped`), bỏ qua lỗi đoán loại/số lượng đối tượng. | **`[0, 1]`**. Cao hơn `joint_mAP_64` đáng kể cho thấy mô hình định vị quỹ đạo tốt hơn nhiều so với đoán gộp. |
+| **`direct_motion_head_mAP_20`** | $\frac{1}{20}\sum_{m=0}^{19} \text{AP}\big(Y_m,\, \sigma(\ell^{\text{mot}}_m)\big)$ (chỉ có ở `FactorizedMotionObjectHead`) | Đo trực tiếp chất lượng đầu đọc `motion_head` trước khi nhân xác suất với `object_head`. | **`[0, 1]`**. Phải cao tương xứng hoặc hơn `noisyor`; nếu tụt thấp báo hiệu nút thắt ở `motion_head`. |
+| **`motion_minus_joint_mAP`** | $\text{motion\_mAP\_20\_maxpool} - \text{joint\_mAP\_64}$ | Lượng mAP bị mất do bài toán ghép/phân biệt `object` (chủ yếu đếm `+`). | **`[0, 1]`**. Lớn (`~0.20` ở baseline) chứng minh nút thắt chính nằm ở nhận diện $O$. |
+| **`vehicles_object_acc` / `pedestrians_card_acc`** | $\mathbb{E}\big[\mathbb{I}(\arg\max_o \hat{p}_{o,m} = o_{\text{gt}}) \mid \sum_o y_{o,m}=1\big]$ | Độ chính xác chọn đúng loại/số lượng đối tượng **khi đã biết chắc quỹ đạo $m$ đang xảy ra (ca đơn)**. | **`[0, 1]`** (ngẫu nhiên xe `0.25`, người `0.50`). Càng cao càng tốt (`> 0.70`). |
+| **`vehicles_cardinality_swap_pct`** | Tỷ lệ (%) ca xe đoán đúng họ (`c↔c+`, `b↔b+`) nhưng sai số lượng đơn/nhóm | Đo lỗi đếm 1 vs nhiều trên cùng loại xe. | **`[0%, 100%]`**. Càng **thấp** càng tốt (baseline `38.0%`, Factorized 10 ep giảm còn `31.0%`). |
+| **`vehicles_type_swap_pct` / `both_swap_pct`** | Tỷ lệ (%) đoán sai loại xe (`c↔b`, `c+↔b+`) và sai cả hai (`type + cardinality`) | Đo lỗi nhầm lẫn ngoại hình ô tô vs xe 2 bánh khi biết đúng quỹ đạo. | **`[0%, 100%]`**. Càng **thấp** càng tốt (`< 5%`). |
+
+### 6.5. M5 — Cấu trúc Phân rã Query $Q$ & Cổng Deconfounder
+
+| Chỉ số | Công thức | Ý nghĩa | Khoảng giá trị & Mốc tốt |
+|---|---|---|---|
+| **`q_veh_cosine` (64-slot)** | $\overline{\cos}(q_{o_1,m_1}, q_{o_2,m_2})$ cho 3 nhóm: `SameTraj_DiffObj`, `SameObj_DiffTraj`, `DiffObj_DiffTraj` | Kiểm tra xem 48 query xe trong `SlotAttention` co cụm dính chùm hay tách theo trục quỹ đạo / đối tượng. | **`[-1, 1]`**. `SameTraj > SameObj > Diff` là hợp lý; `> 0.95` cho cả 3 nhóm cảnh báo query kém phân biệt. |
+| **`q_veh_variance_decomp` (64-slot)** | ANOVA 2 chiều trên $Q_{\text{veh}} \in \mathbb{R}^{4 \times 12 \times d}$: $\%SS_{\text{obj}}$, $\%SS_{\text{mot}}$, $\%SS_{\text{inter}}$ | Tách phương sai query thành 2 trục độc lập (`object`, `motion`) và phần trộn lẫn (`interaction`). | Tổng $= \mathbf{100\%}$. $\%SS_{\text{inter}}$ càng thấp càng ít trộn lẫn; $\%SS_{\text{mot}}$ cao phản ánh query gom theo quỹ đạo. |
+| **`q_20_cosine` (20-slot)** | Cosine trung bình giữa `12` query xe (`veh_12_mean`), `8` query người (`ped_8_mean`), và chéo (`veh_vs_ped_mean`) | Đo độ đa dạng và chống sụp đổ của 20 query quỹ đạo dùng chung. | **`[-1, 1]`**. Nên nằm quanh `0.1 – 0.6` (tránh tiến tới `1.0` gây sụp đổ slot). |
+| **`deconfounder_gates` (20-slot)** | $\sigma(g_{\text{mot}})$ và $\sigma(g_{\text{obj}})$ trong `ContextDeconfounder` | Cho biết mô hình tự học mức độ loại bỏ chiếu song song lên vector bối cảnh $u_{\text{ctx}}$ là bao nhiêu. | **`(0, 1)`** (khởi tạo `0.5`). Giá trị dương rõ rệt (`~0.3 – 0.8`) xác nhận cổng khử nhiễu hoạt động thực tế. |
+
+### 6.6. M6 — Rò rỉ Confounder $U$ trên Mẫu Âm tính ($y=0$)
+
+Chỉ xét các mẫu âm tính thực sự ($y_{o,m}=0$) ở từng lớp $k \in \{0..63\}$ (tối thiểu 20 mẫu âm và $\ge 5$ mẫu mỗi tầng $U$):
+
+| Chỉ số | Công thức | Ý nghĩa | Khoảng giá trị & Mốc tốt |
+|---|---|---|---|
+| **`mean_abs_fa_gap \| ego`** (`median`, `max`) | $\frac{1}{|\mathcal{K}|}\sum_k \Big(\max_u \mathbb{E}[\hat{p}_k \mid y_k=0, \text{ego}=u] - \min_u \mathbb{E}[\hat{p}_k \mid y_k=0, \text{ego}=u]\Big)$ | Đo độ dao động xác suất **báo động giả** chỉ vì trạng thái `ego` (Wait/Right/Straight/Left) thay đổi dù hành động không hề xảy ra. | **`[0, 1]`**. Càng **thấp** càng tốt (**`< 0.03`** là sạch; `> 0.06` báo hiệu đường tắt theo `ego`). |
+| **`mean_rel_fa_gap \| ego`** | $\text{mean}_k\left(\frac{\text{abs\_gap}_k}{\mathbb{E}[\hat{p}_k \mid y_k=0] + 10^{-6}}\right)$ | Độ dao động báo động giả chuẩn hóa theo mức nền xác suất âm tính (nhạy với lớp hiếm có `neg_mean` nhỏ). | **`[0, +\infty)`**. Càng **thấp** càng tốt (`< 0.30`; baseline `0.97` tức dao động gần 100% mức nền). |
+| **`mean_abs_fa_gap \| fg_bin`** (`median`, `max`) | Như trên với $U = \text{fg\_bin} \in \{q_1..q_4\}$ (4 tứ phân vị mật độ tiền cảnh $1 - \overline{M_{\text{bg}}}$) | Đo mức độ báo động giả thay đổi theo mật độ/bối cảnh đường đông hay vắng dù hành động $k$ không có mặt. | **`[0, 1]`**. Càng **thấp** càng tốt (`< 0.03`). |
+| **`mean_rel_fa_gap \| fg_bin`** | $\text{abs\_gap}_k$ chia cho `neg_mean` theo 4 tầng `fg_bin` | Mức nhạy tương đối của báo động giả theo mật độ cảnh `bg_seg`. | **`[0, +\infty)`**. Càng **thấp** càng tốt (`< 0.30`). |
+
+### 6.7. M7 — Khả năng Dự đoán từ Bối cảnh Nền `S_bg` & `ego_x`
+
+Dùng 5-fold Stratified Cross-Validation `LogisticRegression` trên đầu ra `S_bg` (slot nền cuối cùng) và `ego_x` ($128\text{d}$):
+
+| Chỉ số | Công thức | Ý nghĩa | Khoảng giá trị & Mốc tốt |
+|---|---|---|---|
+| **`S_bg → ego`** (`acc` / `macro_f1`) | Accuracy & Macro-F1 dự đoán 4 lớp `ego` chỉ từ `S_bg` | Kiểm tra xem slot nền có gom thông tin chuyển động toàn cảnh của xe ego hay không. | `acc ∈ [0, 1]` (so với `majority_baseline ≈ 0.343`). |
+| **`S_bg → Object Groups`** (`macro_roc_auc` / `macro_ap`) | Trung bình ROC-AUC & AP dự đoán sự có mặt của 6 nhóm `{c, c+, b, b+, p, p+}` chỉ từ `S_bg` | Đo lượng thông tin về **loại/số lượng đối tượng $O$** bị rò rỉ trong biểu diễn bối cảnh nền $U$. | `AUC ∈ [0.5, 1]`, `AP ∈ [0, 1]` (so với `mean_prevalence ≈ 0.277`). Giá trị cao cho thấy nền `S_bg` mang tín hiệu dự đoán $O$ rất mạnh. |
+| **`S_bg → Motions`** (`macro_roc_auc` / `macro_ap`) | Trung bình ROC-AUC & AP dự đoán 20 quỹ đạo $M$ chỉ từ `S_bg` | Đo lượng thông tin về **quỹ đạo $M$** rò rỉ trong `S_bg` (nếu cao và không khử, mô hình dễ dùng nền đoán chuyển động). | `AUC ∈ [0.5, 1]`, `AP ∈ [0, 1]` (so với `mean_prevalence ≈ 0.126`). |
+| **`ego_x → Object Groups`** (`macro_roc_auc` / `macro_ap`) | Trung bình ROC-AUC & AP dự đoán 6 nhóm $O$ chỉ từ vector nhánh `ego_x` | Đo độ liên đới giữa ngữ cảnh hành vi ego và loại/số lượng đối tượng xung quanh (`O ← U → ego`). | `AUC ∈ [0.5, 1]`. Nếu vượt `0.90` (baseline `0.908`), chứng tỏ bối cảnh giao thông gắn cực chặt với sự có mặt của `c+/b+/p+`. |
+| **`ego_x → Motions`** (`macro_roc_auc` / `macro_ap`) | Trung bình ROC-AUC & AP dự đoán 20 quỹ đạo $M$ chỉ từ vector `ego_x` | Đo mức độ hành vi ego tiết lộ quỹ đạo các tác nhân khác thông qua cấu trúc giao lộ $U$. | `AUC ∈ [0.5, 1]`. Cao (`> 0.80`) xác nhận $U$ là biến nhiễu mạnh tác động đồng thời lên cả `ego`, $O$ và $M$. |

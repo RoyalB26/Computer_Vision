@@ -100,6 +100,7 @@ class FactorizedMotionObjectHead(nn.Module):
         num_ped_motions: int = 8,
         geom_dim: int = 32,
         dropout: float = 0.3,
+        shared_motion_head: bool = False,
     ):
         super().__init__()
         self.slot_dim = slot_dim
@@ -108,6 +109,7 @@ class FactorizedMotionObjectHead(nn.Module):
         self.num_veh_motions = num_veh_motions
         self.num_ped_motions = num_ped_motions
         self.num_motions = num_veh_motions + num_ped_motions
+        self.shared_motion_head = shared_motion_head
 
         if self.num_ego_classes > 0:
             in_ego = ego_channel if ego_channel > 0 else slot_dim
@@ -122,16 +124,29 @@ class FactorizedMotionObjectHead(nn.Module):
         self.deconf_obj = ContextDeconfounder(slot_dim, ego_channel)
         self.geom_enc = AttentionGeometryEncoder(geom_dim)
 
-        self.motion_head = nn.Sequential(
-            nn.LayerNorm(slot_dim),
-            nn.Linear(slot_dim, slot_dim // 2),
-            nn.ReLU(inplace=False),
-            nn.Dropout(dropout),
-            nn.Linear(slot_dim // 2, 1),
-        )
-        self.motion_bias = nn.Parameter(torch.zeros(1, self.num_motions))
-
         in_obj = slot_dim + geom_dim
+        motion_hidden = slot_dim // 2
+        if self.shared_motion_head:
+            self.motion_head = nn.Sequential(
+                nn.LayerNorm(slot_dim),
+                nn.Linear(slot_dim, motion_hidden),
+                nn.ReLU(inplace=False),
+                nn.Dropout(dropout),
+                nn.Linear(motion_hidden, 1),
+            )
+            self.motion_proj = None
+            self.motion_weight = None
+        else:
+            self.motion_head = None
+            self.motion_proj = nn.Sequential(
+                nn.LayerNorm(in_obj),
+                nn.Linear(in_obj, motion_hidden),
+                nn.ReLU(inplace=False),
+                nn.Dropout(dropout),
+            )
+            self.motion_weight = nn.Parameter(torch.empty(self.num_motions, motion_hidden))
+            nn.init.normal_(self.motion_weight, 0.0, motion_hidden ** -0.5)
+        self.motion_bias = nn.Parameter(torch.zeros(1, self.num_motions))
         self.veh_obj_head = nn.Sequential(
             nn.LayerNorm(in_obj),
             nn.Linear(in_obj, slot_dim),
@@ -172,7 +187,12 @@ class FactorizedMotionObjectHead(nn.Module):
         obj_deconf, _ = self.deconf_obj(obj_feats, s_bg, ego_x)
         geom_feat = self.geom_enc(attn_mot_vol)  # (B, 20, geom_dim)
 
-        motion_logits = self.motion_head(motion_deconf).squeeze(-1) + self.motion_bias  # (B, 20)
+        if self.shared_motion_head:
+            motion_logits = self.motion_head(motion_deconf).squeeze(-1) + self.motion_bias  # (B, 20)
+        else:
+            motion_in = torch.cat([motion_deconf, geom_feat], dim=-1)  # (B, 20, D + geom_dim)
+            h_mot = self.motion_proj(motion_in)  # (B, 20, motion_hidden)
+            motion_logits = (h_mot * self.motion_weight.unsqueeze(0)).sum(dim=-1) + self.motion_bias  # (B, 20)
 
         obj_in = torch.cat([obj_deconf, geom_feat], dim=-1)  # (B, 20, D + geom_dim)
         veh_obj_logits = self.veh_obj_head(obj_in[:, :self.num_veh_motions])  # (B, 12, 4)
@@ -193,7 +213,12 @@ class FactorizedMotionObjectHead(nn.Module):
         y_actor = torch.cat([veh_flat, ped_flat], dim=1)  # (B, 64)
 
         s_bg_det = s_bg.detach()
-        bg_cf_logits = self.motion_head(s_bg_det).expand(-1, self.num_motions) + self.motion_bias
+        if self.shared_motion_head:
+            bg_cf_logits = self.motion_head(s_bg_det).expand(-1, self.num_motions) + self.motion_bias
+        else:
+            bg_geom_zero = torch.zeros(bsz, geom_feat.shape[-1], device=s_bg_det.device, dtype=s_bg_det.dtype)
+            h_bg = self.motion_proj(torch.cat([s_bg_det, bg_geom_zero], dim=-1))  # (B, motion_hidden)
+            bg_cf_logits = torch.einsum("bd,md->bm", h_bg, self.motion_weight) + self.motion_bias
 
         aux = {
             "motion_logits": motion_logits,

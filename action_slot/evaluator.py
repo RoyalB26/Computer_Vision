@@ -351,6 +351,13 @@ class ActionSlotEvaluator(BaseComponentEvaluator):
                     if self.is_reduced_head and self.S_act == 32:
                         c1, c2, _, _ = REDUCED_SLOT_PAIRS[s_id]
                         sc_s = np.maximum(scores_arr[:, c1], scores_arr[:, c2])
+                    elif self.S_act == 20:
+                        if s_id < 12:
+                            cls_ids = [s_id, 12 + s_id, 24 + s_id, 36 + s_id]
+                        else:
+                            p_id = s_id - 12
+                            cls_ids = [48 + p_id, 56 + p_id]
+                        sc_s = scores_arr[:, cls_ids].max(axis=1)
                     else:
                         sc_s = scores_arr[:, s_id]
                     per_slot_ap.append(float(average_precision_score(y_s, sc_s)))

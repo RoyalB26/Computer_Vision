@@ -161,6 +161,7 @@ class ActionSlotModel(BaseModel):
                 num_ped_motions=8,
                 geom_dim=int(kwargs.get('geom_dim', 32)),
                 dropout=float(kwargs.get('factorized_dropout', 0.3)),
+                shared_motion_head=bool(kwargs.get('shared_motion_head', False)),
             )
         else:
             self.head = Allocated_Head(

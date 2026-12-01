@@ -168,6 +168,12 @@ def _get_slot_gt_info(
                 slot_pos[s_idx] = True
                 slot_tgt[s_idx] = 0 if s_on else 1
         return slot_pos, slot_tgt
+    elif num_action_slots == 20:
+        veh_pos = (actor_gt_64[0:48].reshape(4, 12) > 0.5).any(axis=0)
+        ped_pos = (actor_gt_64[48:64].reshape(2, 8) > 0.5).any(axis=0)
+        slot_pos = np.concatenate([veh_pos, ped_pos])
+        slot_tgt = np.where(slot_pos, 0, 2).astype(np.int64)
+        return slot_pos, slot_tgt
     else:
         slot_pos = actor_gt_64[:num_action_slots] > 0.5
         slot_tgt = np.where(slot_pos, 0, 2).astype(np.int64)
@@ -427,8 +433,32 @@ def _compute_uniform_attn_ablation_logits(
     S_kept = slots_post.shape[1]
     v_mean = v.mean(dim=1, keepdim=True).expand(1, S_kept, -1)
     slots_unif = v_mean + sa.fc2(F.relu(sa.fc1(sa.norm_pre_ff(v_mean))))
-    slots_unif = slots_unif[:, :model.num_actor_class]
-    _, pred_actor_raw = model.head(slots_unif, ego_x=ego_x)
+    if getattr(model, "use_factorized_motion", False):
+        motion_slots_unif = slots_unif[:, :model.num_slots]
+        s_bg_unif = slots_unif[:, model.num_slots] if slots_unif.shape[1] > model.num_slots else None
+        if "conv3d_obj" in sa_cache:
+            x_app = sa_cache["conv3d_obj"].float()
+            obj_unif = x_app.mean(dim=(2, 3, 4)).unsqueeze(1).expand(1, model.num_slots, -1)
+            grid = x_app.shape[2:]
+        else:
+            obj_unif = motion_slots_unif
+            grid = (16, 8, 24)
+        attn_unif = torch.full(
+            (1, model.num_slots, *grid),
+            1.0 / float(sa.num_slots),
+            device=slots_unif.device,
+            dtype=slots_unif.dtype,
+        )
+        _, pred_actor_raw, _ = model.head(
+            motion_slots_unif,
+            ego_x=ego_x,
+            s_bg=s_bg_unif,
+            obj_feats=obj_unif,
+            attn_mot_vol=attn_unif,
+        )
+    else:
+        slots_unif = slots_unif[:, :model.num_actor_class]
+        _, pred_actor_raw = model.head(slots_unif, ego_x=ego_x)
     if is_reduced_head:
         logits_64 = model._process_output(pred_actor_raw)
     else:
@@ -477,14 +507,31 @@ def measure_multitask_gradient_conflict(
         x = (x_proj + pe2d).permute(0, 2, 3, 4, 1).reshape(1, new_seq_len, new_h, new_w, model.slot_dim)
 
         slots, attn_masks = model.slot_attention(x)
+        attn_masks_raw = attn_masks
         b, n, _ = attn_masks.shape
         attn_masks = attn_masks.view(b * n, 1, new_seq_len, new_h, new_w)
         if seq_len > new_seq_len:
             attn_masks = F.interpolate(attn_masks, size=(seq_len, new_h, new_w), mode="trilinear")
         attn_masks = attn_masks.reshape(b, n, seq_len, new_h, new_w).permute(0, 2, 1, 3, 4)
 
-        slots = slots[:, :model.num_actor_class]
-        pred_ego, pred_actor = model.head(slots, ego_x=ego_x)
+        if getattr(model, "use_factorized_motion", False):
+            motion_slots = slots[:, :model.num_slots]
+            s_bg = slots[:, model.num_slots]
+            x_app = model.conv3d_obj(bb_feats).permute(0, 2, 3, 4, 1).contiguous()
+            attn_mot_raw = attn_masks_raw[:, :model.num_slots, :]
+            attn_mot_norm = attn_mot_raw / (attn_mot_raw.sum(dim=-1, keepdim=True) + 1e-8)
+            obj_feats = torch.einsum("bmn,bnd->bmd", attn_mot_norm, x_app.reshape(1, -1, model.slot_dim))
+            attn_mot_vol = attn_mot_raw.reshape(1, model.num_slots, new_seq_len, new_h, new_w)
+            pred_ego, pred_actor, _ = model.head(
+                motion_slots,
+                ego_x=ego_x,
+                s_bg=s_bg,
+                obj_feats=obj_feats,
+                attn_mot_vol=attn_mot_vol,
+            )
+        else:
+            slots = slots[:, :model.num_actor_class]
+            pred_ego, pred_actor = model.head(slots, ego_x=ego_x)
 
         lbl = {
             "ego": target_dict["ego"].to(device).long().unsqueeze(0),

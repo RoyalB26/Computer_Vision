@@ -169,6 +169,8 @@ class ActionSlotComponentProbe:
 
         # 2. Spatiotemporal projection & Ego branch
         self.handles.append(self.model.conv3d.register_forward_hook(self._make_out_hook("proj.conv3d (192->256)")))
+        if getattr(self.model, "conv3d_obj", None) is not None:
+            self.handles.append(self.model.conv3d_obj.register_forward_hook(self._make_out_hook("conv3d_obj", self.sa_cache)))
         if self.model.conv3d_ego is not None:
             self.handles.append(self.model.conv3d_ego.register_forward_hook(self._make_out_hook("proj.conv3d_ego (192->128)")))
         if self.model.pool_ego is not None:
@@ -210,7 +212,7 @@ class ActionSlotComponentProbe:
 
         # 4. Classification Head
         def _head_hook(_mod, _inp, out):
-            pred_ego, pred_actor = out
+            pred_ego, pred_actor = out[:2]
             if pred_actor is not None:
                 self.features["head.actor (Logits)"] = pred_actor.detach()
                 self.sa_cache["pred_actor_raw"] = pred_actor.detach()

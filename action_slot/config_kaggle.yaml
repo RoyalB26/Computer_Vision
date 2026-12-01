@@ -24,9 +24,13 @@ model:
   ego_c: 128
   bg_slot: true
   dropout: 0.5
-  unfreeze_all: true
+  factorized_dropout: 0.5
+  unfreeze_all: false
+  finetune_last_n_stages: 2
+  freeze_bn: true
   use_factorized_motion: true
-  motion_loss_weight: 0.5
+  shared_motion_head: false
+  motion_loss_weight: 1.0
   obj_cond_loss_weight: 0.5
   deconf_cf_weight: 0.1
   deconf_orth_weight: 0.1
@@ -50,6 +54,7 @@ data:
       seed: 42
       pipeline:
         - type: "Action_Slot_Transform"
+          is_train: true
     batch_size: 4
     shuffle: true
     num_workers: 2          # Kaggle có 4 vCPU; accelerate chạy 2 rank -> 2 worker/rank = 4 worker tổng (tránh tranh chấp CPU)
@@ -67,6 +72,7 @@ data:
       seed: 42
       pipeline:
         - type: "Action_Slot_Transform"
+          is_train: false
     batch_size: 1
     shuffle: true
     num_workers: 0
@@ -78,6 +84,12 @@ optimizer:
   type: "AdamW"
   lr: 0.0005
   weight_decay: 0.07
+
+# 4. Learning Rate Scheduler Configuration (Cosine Annealing LR)
+lr_scheduler:
+  type: "CosineAnnealingLR"
+  T_max: 20
+  eta_min: 0.00001
 
 
 # 5. Evaluation Metrics Configuration
