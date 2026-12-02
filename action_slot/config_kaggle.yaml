@@ -32,8 +32,8 @@ model:
   use_bg_augment: true
   bg_aug_prob: 0.4
   shared_motion_head: false
-  use_world_tube_geom: true
-  factorized_obj_head: true
+  use_world_tube_geom: false
+  factorized_obj_head: false
   motion_loss_weight: 1.0
   obj_cond_loss_weight: 0.5
   deconf_cf_weight: 0.1
