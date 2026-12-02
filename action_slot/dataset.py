@@ -73,6 +73,7 @@ class ACTION_SLOT_LMDBDataset(BaseDataset):
         lmdb_readahead: Optional[bool] = None,
         fast_decode: bool = True,
         decode_threads: int = 4,
+        ram_cache_gb: float = 0.0,
         **kwargs,
     ):
         self.split = split.lower()
@@ -80,7 +81,12 @@ class ACTION_SLOT_LMDBDataset(BaseDataset):
         self.lmdb_readahead = lmdb_readahead
         self.fast_decode = fast_decode
         self.decode_threads = max(1, int(decode_threads))
+        self.ram_cache_gb = max(0.0, float(ram_cache_gb))
         self._decode_pool: Optional[ThreadPoolExecutor] = None
+        self._ram_cache_buf: Optional[torch.Tensor] = None
+        self._ram_cache_buf_np: Optional[np.ndarray] = None
+        self._ram_cache_offsets: Optional[torch.Tensor] = None
+        self._ram_cache_key_to_idx: Dict[str, int] = {}
         self.seed = int(seed)
         self.sequence_len = sequence_len
         self.mask_every_frame = mask_every_frame
@@ -132,6 +138,9 @@ class ACTION_SLOT_LMDBDataset(BaseDataset):
             tf0 = tf_list[0]
             self._fast_rgb_hw = tuple(getattr(tf0, "video_size", (256, 768)))
             self._fast_bg_hw = tuple(getattr(tf0, "mask_size", (32, 96)))
+
+        if self.ram_cache_gb > 0.0 and self.data_infos:
+            self._build_ram_jpeg_cache(self.ram_cache_gb)
 
     # Các tiền tố ổ mạng/FUSE phổ biến (Kaggle input = GCS FUSE, Colab Drive = FUSE)
     _NETWORK_PREFIXES = ("/kaggle/input", "/content/drive", "/gcs", "/mnt/gcs")
@@ -726,6 +735,171 @@ class ACTION_SLOT_LMDBDataset(BaseDataset):
                     results.append(pickle.loads(val))
         return results
 
+    def _build_ram_jpeg_cache(self, budget_gb: float) -> None:
+        """Preload raw compressed JPEG/PNG bytes into a single shared-memory uint8 buffer.
+
+        Uses one contiguous ``torch.uint8`` tensor with ``share_memory_()`` + ``int64`` offsets
+        so DataLoader multiprocessing workers share the exact same RAM without Copy-on-Write
+        duplication. For ``val``, caches 100% of the fixed middle clip per scenario; for ``train``,
+        fills round-robin across clip indices so every scenario gets coverage up to ``budget_gb``.
+        """
+        budget_bytes = int(budget_gb * (1024 ** 3))
+        if budget_bytes <= 0:
+            return
+
+        # 1. Collect ordered unique (lmdb_path, key) pairs
+        seen_keys: set = set()
+        ordered_items: List[Tuple[str, str]] = []
+
+        scenario_indices = [info["lmdb_idx"] for info in self.data_infos]
+        if self.split != "train":
+            for real_idx in scenario_indices:
+                path = self.videos_path[real_idx]
+                v_clips = path.get("videos", [])
+                s_clips = path.get("segs", [])
+                if not v_clips:
+                    continue
+                mid = len(v_clips) // 2
+                for k in v_clips[mid]:
+                    if k not in seen_keys:
+                        seen_keys.add(k)
+                        ordered_items.append((path["rgb_path"], k))
+                if mid < len(s_clips):
+                    for i in range(0, self.sequence_len, self.mask_every_frame):
+                        if i < len(s_clips[mid]):
+                            sk = s_clips[mid][i]
+                            if sk not in seen_keys:
+                                seen_keys.add(sk)
+                                ordered_items.append((path["mask_bg_path"], sk))
+        else:
+            max_clips = max(
+                (len(self.videos_path[idx].get("videos", [])) for idx in scenario_indices),
+                default=0,
+            )
+            # Round-robin across clip index so every scenario gets cached early
+            est_max_keys = max(1, budget_bytes // (64 * 1024))
+            for clip_idx in range(max_clips):
+                if len(ordered_items) >= est_max_keys:
+                    break
+                for real_idx in scenario_indices:
+                    path = self.videos_path[real_idx]
+                    v_clips = path.get("videos", [])
+                    s_clips = path.get("segs", [])
+                    if clip_idx >= len(v_clips):
+                        continue
+                    for k in v_clips[clip_idx]:
+                        if k not in seen_keys:
+                            seen_keys.add(k)
+                            ordered_items.append((path["rgb_path"], k))
+                    if clip_idx < len(s_clips):
+                        for i in range(0, self.sequence_len, self.mask_every_frame):
+                            if i < len(s_clips[clip_idx]):
+                                sk = s_clips[clip_idx][i]
+                                if sk not in seen_keys:
+                                    seen_keys.add(sk)
+                                    ordered_items.append((path["mask_bg_path"], sk))
+                    if len(ordered_items) >= est_max_keys:
+                        break
+
+        if not ordered_items:
+            return
+
+        # 2. Pre-allocate single buffer (capped by realistic size for val) to avoid 2x peak RAM
+        est_bytes = min(budget_bytes, max(1024 * 1024, len(ordered_items) * 160 * 1024))
+        buf = torch.empty(est_bytes, dtype=torch.uint8)
+        buf_np = buf.numpy()
+
+        # Group by LMDB path while preserving approximate round-robin priority
+        # Read in batches per LMDB path using zero-copy buffers=True
+        by_lmdb: Dict[str, List[str]] = {}
+        for lmdb_path, key_str in ordered_items:
+            by_lmdb.setdefault(lmdb_path, []).append(key_str)
+
+        offsets_list: List[int] = [0]
+        key_to_idx: Dict[str, int] = {}
+        cursor_pos = 0
+        reached_budget = False
+
+        for lmdb_path, keys in by_lmdb.items():
+            if reached_budget:
+                break
+            env = self._get_lmdb_env(lmdb_path)
+            with env.begin(buffers=True) as txn:
+                for k in keys:
+                    val = txn.get(k.encode("utf-8"))
+                    if val is None:
+                        continue
+                    sample = pickle.loads(val)
+                    raw_img = sample.get("image") if isinstance(sample, dict) else None
+                    if raw_img is None:
+                        continue
+                    n_bytes = len(raw_img)
+                    if cursor_pos + n_bytes > est_bytes:
+                        reached_budget = True
+                        break
+                    buf_np[cursor_pos : cursor_pos + n_bytes] = np.frombuffer(raw_img, dtype=np.uint8)
+                    key_to_idx[k] = len(offsets_list) - 1
+                    cursor_pos += n_bytes
+                    offsets_list.append(cursor_pos)
+
+        if cursor_pos == 0:
+            return
+
+        # Trim unused tail if significantly smaller than pre-allocated buffer (e.g. val)
+        if cursor_pos < int(est_bytes * 0.90):
+            trimmed = torch.empty(cursor_pos, dtype=torch.uint8)
+            trimmed.copy_(buf[:cursor_pos])
+            del buf, buf_np
+            buf = trimmed
+        else:
+            buf = buf[:cursor_pos]
+
+        buf.share_memory_()
+        offsets = torch.tensor(offsets_list, dtype=torch.int64).share_memory_()
+
+        self._ram_cache_buf = buf
+        self._ram_cache_buf_np = buf.numpy()
+        self._ram_cache_offsets = offsets
+        self._ram_cache_key_to_idx = key_to_idx
+
+        used_gb = cursor_pos / (1024 ** 3)
+        print(
+            f"[{self.split.upper()} RAM JPEG CACHE] Preloaded {len(key_to_idx):,} frames "
+            f"({used_gb:.2f} GB / budget {budget_gb:.2f} GB, shared memory across workers)."
+        )
+
+    def _fetch_samples_by_keys_cached(self, env, keys: List[str]) -> List[Any]:
+        """Fetch raw image dicts from shared RAM JPEG cache first, falling back to LMDB on miss."""
+        if self._ram_cache_buf is None or not self._ram_cache_key_to_idx:
+            return self._fetch_samples_by_keys(env, keys)
+
+        if self._ram_cache_buf_np is None:
+            self._ram_cache_buf_np = self._ram_cache_buf.numpy()
+
+        buf_np = self._ram_cache_buf_np
+        offsets = self._ram_cache_offsets
+        k2i = self._ram_cache_key_to_idx
+
+        results: List[Any] = [None] * len(keys)
+        miss_positions: List[int] = []
+        for pos, k in enumerate(keys):
+            idx = k2i.get(k)
+            if idx is not None:
+                start = int(offsets[idx])
+                end = int(offsets[idx + 1])
+                results[pos] = {"image": memoryview(buf_np[start:end])}
+            else:
+                miss_positions.append(pos)
+
+        if miss_positions:
+            with env.begin(buffers=True) as txn:
+                for pos in miss_positions:
+                    val = txn.get(keys[pos].encode("utf-8"))
+                    if val is not None:
+                        results[pos] = pickle.loads(val)
+
+        return [r for r in results if r is not None]
+
     def _get_decode_pool(self) -> Optional[ThreadPoolExecutor]:
         if self.decode_threads <= 1:
             return None
@@ -814,8 +988,8 @@ class ACTION_SLOT_LMDBDataset(BaseDataset):
                 if i < len(seq_seg_all_keys)
             ]
 
-            videos = self._fetch_samples_by_keys(rgb_env, seq_video_keys)
-            bg_masks = self._fetch_samples_by_keys(bg_env, seq_seg_keys)
+            videos = self._fetch_samples_by_keys_cached(rgb_env, seq_video_keys)
+            bg_masks = self._fetch_samples_by_keys_cached(bg_env, seq_seg_keys)
         else:
             videos = self.get_first_n_images_by_prefix(rgb_env, path["rgb_prefix"], num_images=self.sequence_len)
             raw_bg = self.get_first_n_images_by_prefix(bg_env, path["bg_prefix"], num_images=self.sequence_len)
@@ -888,10 +1062,11 @@ class ACTION_SLOT_LMDBDataset(BaseDataset):
         return obj_masks
 
     def __getstate__(self):
-        """Clear unpicklable LMDB environments and thread pools for DataLoader multiprocessing."""
+        """Clear unpicklable LMDB environments, numpy views, and thread pools for DataLoader multiprocessing."""
         state = self.__dict__.copy()
         state["env_cache"] = {}
         state["_decode_pool"] = None
+        state["_ram_cache_buf_np"] = None
         return state
 
     def __setstate__(self, state):
@@ -899,4 +1074,5 @@ class ACTION_SLOT_LMDBDataset(BaseDataset):
         self.__dict__.update(state)
         self.env_cache = {}
         self._decode_pool = None
+        self._ram_cache_buf_np = None
         self._clip_rng = random.Random(self.seed)
