@@ -163,6 +163,7 @@ class ActionSlotModel(BaseModel):
                 dropout=float(kwargs.get('factorized_dropout', 0.3)),
                 shared_motion_head=bool(kwargs.get('shared_motion_head', False)),
                 use_world_tube_geom=bool(kwargs.get('use_world_tube_geom', False)),
+                factorized_obj_head=bool(kwargs.get('factorized_obj_head', False)),
             )
         else:
             self.head = Allocated_Head(
@@ -189,6 +190,8 @@ class ActionSlotModel(BaseModel):
 
         self.use_yolo_v_inject = bool(kwargs.get('use_yolo_v_inject', False))
         self.use_gpu_augment = bool(kwargs.get('use_gpu_augment', False))
+        self.use_bg_augment = bool(kwargs.get('use_bg_augment', False))
+        self.bg_aug_prob = float(kwargs.get('bg_aug_prob', 0.4))
         if self.use_yolo_v_inject:
             self.yolo_injector = SparseYOLOValueInjector(
                 slot_dim=self.slot_dim,
@@ -231,9 +234,9 @@ class ActionSlotModel(BaseModel):
 
 
     @torch.no_grad()
-    def _augment_on_gpu(self, videos_01: Tensor) -> Tensor:
+    def _augment_on_gpu(self, videos_01: Tensor, bg_seg: Optional[Tensor] = None) -> Tensor:
         """Apply temporally consistent, geometry-preserving augmentation on GPU for (B, T, C, H, W) in [0, 1]."""
-        bsz, _, ch, h, w = videos_01.shape
+        bsz, seq_t, ch, h, w = videos_01.shape
         dev = videos_01.device
         dtype = videos_01.dtype
         x = videos_01.clone()
@@ -270,6 +273,34 @@ class ActionSlotModel(BaseModel):
 
         x.clamp_(0.0, 1.0)
 
+        # Causal Pixel-level BG Intervention: perturb only BG pixels (bg_seg == 1) while keeping FG 100% intact
+        if self.use_bg_augment and bg_seg is not None and self.bg_aug_prob > 0.0:
+            do_bg = (torch.rand(bsz, 1, 1, 1, 1, device=dev) < self.bg_aug_prob).to(dtype)
+            if do_bg.any():
+                if bg_seg.ndim == 5:
+                    # (B, T_seg, 1, H_seg, W_seg) -> (B, 1, T_seg, H_seg, W_seg)
+                    mask = bg_seg.to(device=dev, dtype=dtype).permute(0, 2, 1, 3, 4)
+                elif bg_seg.ndim == 4:
+                    mask = bg_seg.to(device=dev, dtype=dtype).unsqueeze(1)
+                else:
+                    mask = None
+                if mask is not None:
+                    mask_bg = F.interpolate(mask, size=(seq_t, h, w), mode="nearest").permute(0, 2, 1, 3, 4)
+                    # Temporally consistent per-channel color/brightness shift on BG
+                    bg_rgb_scale = torch.empty(bsz, 1, ch, 1, 1, device=dev, dtype=dtype).uniform_(0.35, 1.35)
+                    bg_bias = torch.empty(bsz, 1, ch, 1, 1, device=dev, dtype=dtype).uniform_(-0.12, 0.12)
+                    x_bg = (x * bg_rgb_scale + bg_bias).clamp_(0.0, 1.0)
+                    # Optional BG spatial blur (50% of BG-perturbed clips) to suppress Town texture shortcuts
+                    do_blur = (torch.rand(bsz, 1, 1, 1, 1, device=dev) < 0.5).to(dtype)
+                    if do_blur.any():
+                        x_blur = F.avg_pool2d(
+                            x_bg.reshape(bsz * seq_t, ch, h, w), kernel_size=7, stride=1, padding=3
+                        ).reshape(bsz, seq_t, ch, h, w)
+                        x_bg = x_bg * (1.0 - do_blur) + x_blur * do_blur
+                    apply_bg = mask_bg * do_bg
+                    x = x * (1.0 - apply_bg) + x_bg * apply_bg
+                    x.clamp_(0.0, 1.0)
+
         area = h * w
         for b in range(bsz):
             if torch.rand((), device=dev).item() < 0.25:
@@ -286,6 +317,7 @@ class ActionSlotModel(BaseModel):
     def extract_features(
         self,
         videos: Union[List[torch.Tensor], torch.Tensor],
+        bg_seg: Optional[Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if isinstance(videos, list):
             videos = torch.stack(videos, dim=0)
@@ -297,7 +329,7 @@ class ActionSlotModel(BaseModel):
             else:
                 videos_01 = (videos.float() * 0.225 + 0.45).clamp_(0.0, 1.0)
             if self.training and self.use_gpu_augment:
-                videos_01 = self._augment_on_gpu(videos_01)
+                videos_01 = self._augment_on_gpu(videos_01, bg_seg=bg_seg)
             videos = (videos_01 - 0.45) / 0.225
         elif videos.dtype == torch.uint8:
             # Chuyển uint8 [0, 255] -> float32 chuẩn hóa (mean=0.45, std=0.225) trên GPU để giảm 4x băng thông CPU->GPU
@@ -430,9 +462,13 @@ class ActionSlotModel(BaseModel):
         pred['actor'] = self._process_output(pred['actor'])
         return pred
 
-    def _encode_predictions(self, inputs: torch.Tensor) -> Dict[str, Any]:
+    def _encode_predictions(
+        self,
+        inputs: torch.Tensor,
+        bg_seg: Optional[Tensor] = None,
+    ) -> Dict[str, Any]:
         """Extract slot representations and run classification head."""
-        slots, ego_x, attn_masks = self.extract_features(inputs)
+        slots, ego_x, attn_masks = self.extract_features(inputs, bg_seg=bg_seg)
         if self.use_factorized_motion:
             ctx = self._last_factorized_ctx or {}
             pred_ego, pred_actor, factorized_aux = self.head(slots, ego_x=ego_x, **ctx)
@@ -456,7 +492,13 @@ class ActionSlotModel(BaseModel):
         **kwargs,
     ) -> Dict[str, torch.Tensor]:
         """Tính toán Detection Loss trong quá trình huấn luyện với FPN và Deformable Sampling Loss."""
-        pred = self._encode_predictions(inputs)
+        bg_seg = None
+        if self.use_gpu_augment and self.use_bg_augment and targets:
+            if isinstance(targets, list) and isinstance(targets[0], dict) and "bg_seg" in targets[0]:
+                bg_seg = torch.stack([d["bg_seg"] for d in targets], dim=0)
+            elif isinstance(targets, dict) and "bg_seg" in targets:
+                bg_seg = targets["bg_seg"]
+        pred = self._encode_predictions(inputs, bg_seg=bg_seg)
         return self._compute_losses(pred, targets)
 
     def predict(

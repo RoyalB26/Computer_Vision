@@ -332,13 +332,37 @@ class ActionSlotLoss(nn.Module):
                 sq_diff = (p_mot.unsqueeze(1) - p_mot.unsqueeze(0)).pow(2)
                 loss_deconf_ego_var = sq_diff[valid].mean()
 
-        return {
+        losses = {
             "loss_motion": self.motion_loss_weight * loss_motion,
             "loss_obj_cond": self.obj_cond_loss_weight * loss_obj_cond,
             "loss_deconf_cf": self.deconf_cf_weight * loss_deconf_cf,
             "loss_deconf_orth": self.deconf_orth_weight * loss_deconf_orth,
             "loss_deconf_ego_var": self.deconf_ego_var_weight * loss_deconf_ego_var,
         }
+
+        if "veh_type_logits" in aux and "card_group_logits" in aux:
+            # Direct supervision for 3-factor Object Head: Type (car/bike) & Shared Cardinality (group+)
+            if veh_active.any():
+                y_type = torch.stack(
+                    [y_veh[:, :, 0:2].amax(dim=-1), y_veh[:, :, 2:4].amax(dim=-1)], dim=-1
+                )
+                loss_obj_type = self.obj_cond_bce(aux["veh_type_logits"][veh_active], y_type[veh_active])
+            else:
+                loss_obj_type = aux["veh_type_logits"].sum() * 0.0
+
+            all_active = y_motion > 0.5
+            if all_active.any():
+                y_card_veh = torch.maximum(y_veh[:, :, 1], y_veh[:, :, 3])  # c+ or b+
+                y_card_ped = y_ped[:, :, 1]                                  # p+
+                y_card = torch.cat([y_card_veh, y_card_ped], dim=1)          # (B, 20)
+                loss_obj_card = self.obj_cond_bce(aux["card_group_logits"][all_active], y_card[all_active])
+            else:
+                loss_obj_card = aux["card_group_logits"].sum() * 0.0
+
+            losses["loss_obj_type"] = 0.3 * self.obj_cond_loss_weight * loss_obj_type
+            losses["loss_obj_card"] = 0.5 * self.obj_cond_loss_weight * loss_obj_card
+
+        return losses
 
     def forward(self, pred, label, validate=False):
         ego_loss = self.ego_loss(pred['ego'], label['ego'])
