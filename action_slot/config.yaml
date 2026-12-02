@@ -26,7 +26,7 @@ model:
   bg_slot: true
   dropout: 0.5
   unfreeze_all: true
-  use_yolo_v_inject: true
+  use_yolo_v_inject: false
   yolo_weights: "yolo11n.pt"
   yolo_keyframe_stride: 4
   yolo_proj_dim: 128
