@@ -162,6 +162,7 @@ class ActionSlotModel(BaseModel):
                 geom_dim=int(kwargs.get('geom_dim', 32)),
                 dropout=float(kwargs.get('factorized_dropout', 0.3)),
                 shared_motion_head=bool(kwargs.get('shared_motion_head', False)),
+                use_world_tube_geom=bool(kwargs.get('use_world_tube_geom', False)),
             )
         else:
             self.head = Allocated_Head(

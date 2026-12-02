@@ -5,6 +5,7 @@ from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch import Tensor
 
 
@@ -58,26 +59,106 @@ class ContextDeconfounder(nn.Module):
 
 
 class AttentionGeometryEncoder(nn.Module):
-    """Encode spatiotemporal extent & cardinality cues from each motion slot's attention volume."""
+    """Encode spatiotemporal extent & cardinality cues from each motion slot's attention volume.
 
-    def __init__(self, out_dim: int = 32):
+    When ``use_world_tube=True``, extracts a per-frame 9D World-Tube sequence
+    (mass, peak, area, centroid mu_x/mu_y, centroid velocity dmu_x/dmu_y,
+    spatial spread sigma_xy, and soft 2D local-peak count) and processes it
+    with a lightweight 1D temporal CNN to distinguish single smooth world-tubes
+    (c/b/p) from multi-actor or time-staggered groups (c+/b+/p+).
+    """
+
+    def __init__(self, out_dim: int = 32, use_world_tube: bool = False):
         super().__init__()
-        self.mlp = nn.Sequential(
-            nn.Linear(4, out_dim),
-            nn.LayerNorm(out_dim),
-            nn.ReLU(inplace=False),
-        )
+        self.out_dim = out_dim
+        self.use_world_tube = use_world_tube
+        if use_world_tube:
+            self.mlp = None
+            num_groups = 4 if out_dim % 4 == 0 else 1
+            self.temporal_net = nn.Sequential(
+                nn.Conv1d(9, out_dim, kernel_size=3, padding=1),
+                nn.GroupNorm(num_groups, out_dim),
+                nn.ReLU(inplace=False),
+                nn.Conv1d(out_dim, out_dim, kernel_size=3, padding=1),
+                nn.GroupNorm(num_groups, out_dim),
+                nn.ReLU(inplace=False),
+            )
+            self.out_proj = nn.Sequential(
+                nn.Linear(out_dim * 2, out_dim),
+                nn.LayerNorm(out_dim),
+                nn.ReLU(inplace=False),
+            )
+        else:
+            self.mlp = nn.Sequential(
+                nn.Linear(4, out_dim),
+                nn.LayerNorm(out_dim),
+                nn.ReLU(inplace=False),
+            )
+            self.temporal_net = None
+            self.out_proj = None
 
     def forward(self, attn_mot_vol: Tensor) -> Tensor:
         """Compute (B, M, out_dim) geometry descriptors from (B, M, T, H, W) attention."""
-        mass_mean = attn_mot_vol.mean(dim=(2, 3, 4))
-        mass_max = attn_mot_vol.amax(dim=(2, 3, 4))
-        active_area = torch.sigmoid(10.0 * (attn_mot_vol - 0.1)).mean(dim=(2, 3, 4))
-        temporal_span = attn_mot_vol.amax(dim=(3, 4)).mean(dim=2)
-        geom_stats = torch.stack(
-            [mass_mean, mass_max, active_area, temporal_span], dim=-1
-        )  # (B, M, 4)
-        return self.mlp(geom_stats)
+        if not self.use_world_tube:
+            mass_mean = attn_mot_vol.mean(dim=(2, 3, 4))
+            mass_max = attn_mot_vol.amax(dim=(2, 3, 4))
+            active_area = torch.sigmoid(10.0 * (attn_mot_vol - 0.1)).mean(dim=(2, 3, 4))
+            temporal_span = attn_mot_vol.amax(dim=(3, 4)).mean(dim=2)
+            geom_stats = torch.stack(
+                [mass_mean, mass_max, active_area, temporal_span], dim=-1
+            )  # (B, M, 4)
+            return self.mlp(geom_stats)
+
+        bsz, num_m, t_len, height, width = attn_mot_vol.shape
+        device, dtype = attn_mot_vol.device, attn_mot_vol.dtype
+
+        e_mean = attn_mot_vol.mean(dim=(3, 4))  # (B, M, T)
+        e_max = attn_mot_vol.amax(dim=(3, 4))  # (B, M, T)
+        active_area = torch.sigmoid(10.0 * (attn_mot_vol - 0.1)).mean(dim=(3, 4))  # (B, M, T)
+
+        w = attn_mot_vol / (attn_mot_vol.sum(dim=(3, 4), keepdim=True) + 1e-6)
+        ys = (
+            torch.linspace(-1.0, 1.0, height, device=device, dtype=dtype)
+            if height > 1
+            else torch.zeros(1, device=device, dtype=dtype)
+        ).view(1, 1, 1, height, 1)
+        xs = (
+            torch.linspace(-1.0, 1.0, width, device=device, dtype=dtype)
+            if width > 1
+            else torch.zeros(1, device=device, dtype=dtype)
+        ).view(1, 1, 1, 1, width)
+
+        mu_x = (w * xs).sum(dim=(3, 4))  # (B, M, T)
+        mu_y = (w * ys).sum(dim=(3, 4))  # (B, M, T)
+        if t_len > 1:
+            dmu_x = F.pad(mu_x[:, :, 1:] - mu_x[:, :, :-1], (1, 0))
+            dmu_y = F.pad(mu_y[:, :, 1:] - mu_y[:, :, :-1], (1, 0))
+        else:
+            dmu_x = torch.zeros_like(mu_x)
+            dmu_y = torch.zeros_like(mu_y)
+
+        var_xy = (
+            w * ((xs - mu_x.unsqueeze(-1).unsqueeze(-1)).pow(2)
+                 + (ys - mu_y.unsqueeze(-1).unsqueeze(-1)).pow(2))
+        ).sum(dim=(3, 4))
+        sigma_xy = torch.sqrt(var_xy.clamp_min(1e-6))  # (B, M, T)
+
+        attn_2d = attn_mot_vol.reshape(bsz * num_m * t_len, 1, height, width)
+        local_max = F.max_pool2d(attn_2d, kernel_size=3, stride=1, padding=1)
+        soft_peaks = torch.sigmoid(20.0 * (attn_2d - local_max + 1e-3)) * torch.sigmoid(
+            10.0 * (attn_2d - 0.1)
+        )
+        peak_count = torch.log1p(soft_peaks.sum(dim=(2, 3)).reshape(bsz, num_m, t_len))
+
+        g_seq = torch.stack(
+            [e_mean, e_max, active_area, mu_x, mu_y, dmu_x, dmu_y, sigma_xy, peak_count],
+            dim=2,
+        )  # (B, M, 9, T)
+        h_seq = self.temporal_net(g_seq.reshape(bsz * num_m, 9, t_len))  # (B*M, out_dim, T)
+        h_mean = h_seq.mean(dim=-1)
+        h_max = h_seq.amax(dim=-1)
+        h_cat = torch.cat([h_mean, h_max], dim=-1).reshape(bsz, num_m, self.out_dim * 2)
+        return self.out_proj(h_cat)
 
 
 def _factorized_joint_logit(motion_logit: Tensor, obj_logit: Tensor) -> Tensor:
@@ -101,6 +182,7 @@ class FactorizedMotionObjectHead(nn.Module):
         geom_dim: int = 32,
         dropout: float = 0.3,
         shared_motion_head: bool = False,
+        use_world_tube_geom: bool = False,
     ):
         super().__init__()
         self.slot_dim = slot_dim
@@ -110,6 +192,7 @@ class FactorizedMotionObjectHead(nn.Module):
         self.num_ped_motions = num_ped_motions
         self.num_motions = num_veh_motions + num_ped_motions
         self.shared_motion_head = shared_motion_head
+        self.use_world_tube_geom = use_world_tube_geom
 
         if self.num_ego_classes > 0:
             in_ego = ego_channel if ego_channel > 0 else slot_dim
@@ -122,7 +205,7 @@ class FactorizedMotionObjectHead(nn.Module):
 
         self.deconf_motion = ContextDeconfounder(slot_dim, ego_channel)
         self.deconf_obj = ContextDeconfounder(slot_dim, ego_channel)
-        self.geom_enc = AttentionGeometryEncoder(geom_dim)
+        self.geom_enc = AttentionGeometryEncoder(geom_dim, use_world_tube=use_world_tube_geom)
 
         in_obj = slot_dim + geom_dim
         motion_hidden = slot_dim // 2
