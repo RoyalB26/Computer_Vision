@@ -26,7 +26,7 @@ model:
   bg_slot: true
   dropout: 0.5
   factorized_dropout: 0.5
-  unfreeze_all: true
+  unfreeze_all: false
   finetune_last_n_stages: 2
   freeze_bn: true
   use_factorized_motion: true
@@ -59,12 +59,12 @@ data:
       sequence_len: 16
       seed: 42
       decode_threads: 2
-      ram_cache_gb: 28.0
+      ram_cache_gb: 20.0
       pipeline:
         - type: "Action_Slot_Transform"
     batch_size: 8
     shuffle: true
-    num_workers: 12
+    num_workers: 8
     pin_memory: true
     persistent_workers: true
 
@@ -82,7 +82,7 @@ data:
         - type: "Action_Slot_Transform"
     batch_size: 8
     shuffle: false
-    num_workers: 12
+    num_workers: 8
     pin_memory: true
     persistent_workers: true
 

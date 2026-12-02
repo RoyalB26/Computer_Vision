@@ -854,8 +854,16 @@ class ACTION_SLOT_LMDBDataset(BaseDataset):
         else:
             buf = buf[:cursor_pos]
 
-        buf.share_memory_()
-        offsets = torch.tensor(offsets_list, dtype=torch.int64).share_memory_()
+        shm_mode = "process RAM (fork zero-copy)"
+        try:
+            buf.share_memory_()
+            offsets = torch.tensor(offsets_list, dtype=torch.int64).share_memory_()
+            shm_mode = "shared memory (/dev/shm)"
+        except RuntimeError:
+            # Colab/Docker /dev/shm is smaller than total system RAM (e.g. ~20GB vs 51GB).
+            # A read-only contiguous uint8 tensor in regular RAM is still shared zero-copy
+            # across Linux forked DataLoader workers without Copy-on-Write overhead.
+            offsets = torch.tensor(offsets_list, dtype=torch.int64)
 
         self._ram_cache_buf = buf
         self._ram_cache_buf_np = buf.numpy()
@@ -865,7 +873,7 @@ class ACTION_SLOT_LMDBDataset(BaseDataset):
         used_gb = cursor_pos / (1024 ** 3)
         print(
             f"[{self.split.upper()} RAM JPEG CACHE] Preloaded {len(key_to_idx):,} frames "
-            f"({used_gb:.2f} GB / budget {budget_gb:.2f} GB, shared memory across workers)."
+            f"({used_gb:.2f} GB / budget {budget_gb:.2f} GB, {shm_mode})."
         )
 
     def _fetch_samples_by_keys_cached(self, env, keys: List[str]) -> List[Any]:
