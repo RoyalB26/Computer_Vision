@@ -246,9 +246,9 @@ class FactorizedMotionObjectHead(nn.Module):
                 nn.Linear(in_obj, motion_hidden),
                 nn.ReLU(inplace=False),
                 nn.Dropout(dropout),
-                nn.Linear(motion_hidden, 1),  # shared group (+) log-odds across all 20 slots
+                nn.Linear(motion_hidden, 2),  # [single, group+] shared across all 20 slots
             )
-            self.card_family_bias = nn.Parameter(torch.zeros(2))  # [veh_bias, ped_bias]
+            self.card_family_bias = nn.Parameter(torch.zeros(2, 2))  # [veh(single,grp), ped(single,grp)]
             self.veh_obj_head = None
             self.ped_obj_head = None
         else:
@@ -304,20 +304,17 @@ class FactorizedMotionObjectHead(nn.Module):
 
         obj_in = torch.cat([obj_deconf, geom_feat], dim=-1)  # (B, 20, D + geom_dim)
         veh_type_logits = None
-        card_group_logits = None
+        card_logits = None
         if self.factorized_obj_head:
             veh_type_logits = self.veh_type_head(obj_deconf[:, :self.num_veh_motions])  # (B, 12, 2) [car, bike]
-            raw_card = self.shared_card_head(obj_in).squeeze(-1)  # (B, 20)
-            l_grp_veh = raw_card[:, :self.num_veh_motions] + self.card_family_bias[0]
-            l_grp_ped = raw_card[:, self.num_veh_motions:] + self.card_family_bias[1]
-            card_group_logits = torch.cat([l_grp_veh, l_grp_ped], dim=1)  # (B, 20)
+            raw_card = self.shared_card_head(obj_in)  # (B, 20, 2) [single, group+]
+            veh_card_logits = raw_card[:, :self.num_veh_motions] + self.card_family_bias[0].view(1, 1, 2)
+            ped_obj_logits = raw_card[:, self.num_veh_motions:] + self.card_family_bias[1].view(1, 1, 2)
+            card_logits = torch.cat([veh_card_logits, ped_obj_logits], dim=1)  # (B, 20, 2)
 
-            # Complementary single vs group+ log-odds: P(single) = 1 - P(group+)
-            veh_card_logits = torch.stack([-l_grp_veh, l_grp_veh], dim=-1)  # (B, 12, 2)
             car_pair = _factorized_joint_logit(veh_type_logits[:, :, 0:1], veh_card_logits)   # [c, c+]
             bike_pair = _factorized_joint_logit(veh_type_logits[:, :, 1:2], veh_card_logits)  # [b, b+]
             veh_obj_logits = torch.cat([car_pair, bike_pair], dim=-1)  # (B, 12, 4) [c, c+, b, b+]
-            ped_obj_logits = torch.stack([-l_grp_ped, l_grp_ped], dim=-1)  # (B, 8, 2) [p, p+]
         else:
             veh_obj_logits = self.veh_obj_head(obj_in[:, :self.num_veh_motions])  # (B, 12, 4)
             ped_obj_logits = self.ped_obj_head(obj_in[:, self.num_veh_motions:])  # (B, 8, 2)
@@ -352,7 +349,7 @@ class FactorizedMotionObjectHead(nn.Module):
             "motion_slots_deconf": motion_deconf,
             "s_bg_detached": s_bg_det,
         }
-        if veh_type_logits is not None and card_group_logits is not None:
+        if veh_type_logits is not None and card_logits is not None:
             aux["veh_type_logits"] = veh_type_logits
-            aux["card_group_logits"] = card_group_logits
+            aux["card_logits"] = card_logits
         return y_ego, y_actor, aux
