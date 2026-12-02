@@ -138,5 +138,5 @@ train_cfg:
   val_interval: 10                           # Đánh giá validation và tính mAP mỗi 10 epochs
   log_interval: 2500                        # In log tiến trình mỗi 2500 batches
   grad_clip: null                           # Không clip gradient (đồng bộ với D:\v7\Action-slot)
-  use_amp: false                            # Chạy FP32 chính xác cao
+  use_amp: true                             # FP16 AMP cho X3D Backbone (SlotAttention/Head/Loss tự chạy FP32 an toàn cho T4)
   accumulate: 2                             # Tích lũy gradient (8 * 3 = 24 samples tương đương batch_size=24 của v7)

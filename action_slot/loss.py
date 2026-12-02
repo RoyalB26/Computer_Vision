@@ -366,36 +366,41 @@ class ActionSlotLoss(nn.Module):
         return losses
 
     def forward(self, pred, label, validate=False):
-        ego_loss = self.ego_loss(pred['ego'], label['ego'])
-
         pred_actor = pred['actor']
-        actor = label['actor']  # shape: (B, 64)
-        if pred_actor.ndim == 3:
-            # ReduceAllocatedHead: (B, 32, 3)
-            B = actor.shape[0]
-            part1 = actor[:, 0:24].reshape(B, 2, 12).transpose(1, 2)
-            part2 = actor[:, 24:48].reshape(B, 2, 12).transpose(1, 2)
-            part3 = actor[:, 48:64].reshape(B, 2, 8).transpose(1, 2)
-            fg = torch.cat([part1, part2, part3], dim=1)  # shape: (B, 32, 2)
-            targets = torch.where(
-                fg.sum(dim=-1) == 0,
-                2,
-                fg.argmax(dim=-1)
-            ).long()  # shape: (B, 32), dtype: torch.long
-            actor_loss = self.actor_loss_reduce(pred_actor, targets)
-        else:
-            # Allocated_Head / FactorizedMotionObjectHead: (B, 64)
-            actor_loss = self.actor_loss(pred_actor, actor.float())
+        amp_dev = pred_actor.device.type if pred_actor.device.type in ("cuda", "cpu") else "cuda"
+        with torch.amp.autocast(device_type=amp_dev, enabled=False):
+            ego_logits = pred['ego'].float() if pred.get('ego') is not None else None
+            ego_loss = self.ego_loss(ego_logits, label['ego'])
 
-        attention_loss = self.attn_loss(pred['attn'], label, validate)
+            pred_actor = pred_actor.float()
+            actor = label['actor']  # shape: (B, 64)
+            if pred_actor.ndim == 3:
+                # ReduceAllocatedHead: (B, 32, 3)
+                B = actor.shape[0]
+                part1 = actor[:, 0:24].reshape(B, 2, 12).transpose(1, 2)
+                part2 = actor[:, 24:48].reshape(B, 2, 12).transpose(1, 2)
+                part3 = actor[:, 48:64].reshape(B, 2, 8).transpose(1, 2)
+                fg = torch.cat([part1, part2, part3], dim=1)  # shape: (B, 32, 2)
+                targets = torch.where(
+                    fg.sum(dim=-1) == 0,
+                    2,
+                    fg.argmax(dim=-1)
+                ).long()  # shape: (B, 32), dtype: torch.long
+                actor_loss = self.actor_loss_reduce(pred_actor, targets)
+            else:
+                # Allocated_Head / FactorizedMotionObjectHead: (B, 64)
+                actor_loss = self.actor_loss(pred_actor, actor.float())
 
-        loss = {"loss_actor": actor_loss}
-        if ego_loss is not None:
-            loss["loss_ego"] = 0.5 * ego_loss
-        loss |= attention_loss
+            attention_loss = self.attn_loss(pred['attn'].float(), label, validate)
 
-        factorized_aux = pred.get("factorized_aux")
-        if factorized_aux is not None:
-            loss |= self._factorized_losses(factorized_aux, actor, label['ego'])
+            loss = {"loss_actor": actor_loss}
+            if ego_loss is not None:
+                loss["loss_ego"] = 0.5 * ego_loss
+            loss |= attention_loss
 
-        return loss
+            factorized_aux = pred.get("factorized_aux")
+            if factorized_aux is not None:
+                aux_fp32 = {k: (v.float() if isinstance(v, torch.Tensor) else v) for k, v in factorized_aux.items()}
+                loss |= self._factorized_losses(aux_fp32, actor, label['ego'])
+
+            return loss

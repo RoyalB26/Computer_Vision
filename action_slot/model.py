@@ -362,25 +362,32 @@ class ActionSlotModel(BaseModel):
             else None
         )
 
-        # 4. Slot Attention
-        slots, attn_masks = self.slot_attention(x, v_extra=yolo_v_extra)
+        # 4. Slot Attention & Factorized Pooling in FP32 (prevents FP16 underflow on eps=1e-8)
+        x_app = self.conv3d_obj(feats).permute(0, 2, 3, 4, 1).contiguous() if self.use_factorized_motion else None
+        amp_dev = x.device.type if x.device.type in ("cuda", "cpu") else "cuda"
+        with torch.amp.autocast(device_type=amp_dev, enabled=False):
+            x_fp32 = x.float()
+            yolo_v_fp32 = yolo_v_extra.float() if yolo_v_extra is not None else None
+            slots, attn_masks = self.slot_attention(x_fp32, v_extra=yolo_v_fp32)
 
-        if self.use_factorized_motion:
-            motion_slots = slots[:, :self.num_slots]
-            s_bg = slots[:, self.num_slots]
-            x_app = self.conv3d_obj(feats).permute(0, 2, 3, 4, 1).contiguous()
-            x_app_flat = x_app.reshape(batch_size, new_seq_len * new_h * new_w, self.slot_dim)
-            attn_mot_raw = attn_masks[:, :self.num_slots, :]
-            attn_mot_norm = attn_mot_raw / (attn_mot_raw.sum(dim=-1, keepdim=True) + 1e-8)
-            obj_feats = torch.einsum("bmn,bnd->bmd", attn_mot_norm, x_app_flat)
-            attn_mot_vol = attn_mot_raw.reshape(batch_size, self.num_slots, new_seq_len, new_h, new_w)
-            self._last_factorized_ctx = {
-                "s_bg": s_bg,
-                "obj_feats": obj_feats,
-                "attn_mot_vol": attn_mot_vol,
-            }
-        else:
-            self._last_factorized_ctx = None
+            if self.use_factorized_motion:
+                motion_slots = slots[:, :self.num_slots]
+                s_bg = slots[:, self.num_slots]
+                x_app_flat = x_app.float().reshape(batch_size, new_seq_len * new_h * new_w, self.slot_dim)
+                attn_mot_raw = attn_masks[:, :self.num_slots, :]
+                attn_mot_norm = attn_mot_raw / (attn_mot_raw.sum(dim=-1, keepdim=True) + 1e-8)
+                obj_feats = torch.einsum("bmn,bnd->bmd", attn_mot_norm, x_app_flat)
+                attn_mot_vol = attn_mot_raw.reshape(batch_size, self.num_slots, new_seq_len, new_h, new_w)
+                self._last_factorized_ctx = {
+                    "s_bg": s_bg,
+                    "obj_feats": obj_feats,
+                    "attn_mot_vol": attn_mot_vol,
+                }
+            else:
+                self._last_factorized_ctx = None
+
+        if ego_x is not None:
+            ego_x = ego_x.float()
 
         # 5. Attention map upsampling back to input frame count
         b, n, _ = attn_masks.shape
@@ -469,21 +476,23 @@ class ActionSlotModel(BaseModel):
     ) -> Dict[str, Any]:
         """Extract slot representations and run classification head."""
         slots, ego_x, attn_masks = self.extract_features(inputs, bg_seg=bg_seg)
-        if self.use_factorized_motion:
-            ctx = self._last_factorized_ctx or {}
-            pred_ego, pred_actor, factorized_aux = self.head(slots, ego_x=ego_x, **ctx)
+        amp_dev = slots.device.type if slots.device.type in ("cuda", "cpu") else "cuda"
+        with torch.amp.autocast(device_type=amp_dev, enabled=False):
+            if self.use_factorized_motion:
+                ctx = self._last_factorized_ctx or {}
+                pred_ego, pred_actor, factorized_aux = self.head(slots.float(), ego_x=ego_x.float() if ego_x is not None else None, **ctx)
+                return {
+                    "actor": pred_actor,
+                    "ego": pred_ego,
+                    "attn": attn_masks,
+                    "factorized_aux": factorized_aux,
+                }
+            pred_ego, pred_actor = self.head(slots.float(), ego_x=ego_x.float() if ego_x is not None else None)
             return {
                 "actor": pred_actor,
                 "ego": pred_ego,
                 "attn": attn_masks,
-                "factorized_aux": factorized_aux,
             }
-        pred_ego, pred_actor = self.head(slots, ego_x=ego_x)
-        return {
-            "actor": pred_actor,
-            "ego": pred_ego,
-            "attn": attn_masks,
-        }
 
     def forward_train(
         self,
