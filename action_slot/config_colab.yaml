@@ -36,6 +36,8 @@ model:
   shared_motion_head: false
   use_world_tube_geom: true
   factorized_obj_head: true
+  use_logit_adjust: true
+  logit_adjust_tau: 0.5
   motion_loss_weight: 1.0
   obj_cond_loss_weight: 0.5
   deconf_cf_weight: 0.1

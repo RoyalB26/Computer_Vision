@@ -32,6 +32,8 @@ class ActionSlotLoss(nn.Module):
         deconf_cf_weight: float = 0.1,
         deconf_orth_weight: float = 0.1,
         deconf_ego_var_weight: float = 0.2,
+        use_logit_adjust: bool = False,
+        logit_adjust_tau: float = 0.5,
     ):
         super(ActionSlotLoss, self).__init__()
         self.num_actor_class = num_actor_class
@@ -43,6 +45,14 @@ class ActionSlotLoss(nn.Module):
         self.deconf_cf_weight = deconf_cf_weight
         self.deconf_orth_weight = deconf_orth_weight
         self.deconf_ego_var_weight = deconf_ego_var_weight
+        self.use_logit_adjust = bool(use_logit_adjust)
+        self.logit_adjust_tau = float(logit_adjust_tau)
+
+        # Online EMA buffers for train class priors (used only when use_logit_adjust=True)
+        self.register_buffer("ema_actor_prior", torch.full((num_actor_class,), 0.05))
+        self.register_buffer("ema_type_prior", torch.full((2,), 0.5))
+        self.register_buffer("ema_card_prior", torch.full((2, 2), 0.5))
+        self._ema_momentum = 0.01
 
         self.bg_mask = True
         self.bg_slot = True
@@ -284,7 +294,7 @@ class ActionSlotLoss(nn.Module):
         loss = (raw_loss * sample_weights).sum() / sample_weights.sum()
         return loss
 
-    def _factorized_losses(self, aux: dict, actor: Tensor, ego: Tensor) -> dict:
+    def _factorized_losses(self, aux: dict, actor: Tensor, ego: Tensor, validate: bool = False) -> dict:
         """Compute direct motion, conditional object, and context-deconfounding losses."""
         B = actor.shape[0]
         y_veh = actor[:, 0:48].reshape(B, 4, 12).transpose(1, 2).float()  # (B, 12, 4)
@@ -346,7 +356,15 @@ class ActionSlotLoss(nn.Module):
                 y_type = torch.stack(
                     [y_veh[:, :, 0:2].amax(dim=-1), y_veh[:, :, 2:4].amax(dim=-1)], dim=-1
                 )
-                loss_obj_type = self.obj_cond_bce(aux["veh_type_logits"][veh_active], y_type[veh_active])
+                type_logits_act = aux["veh_type_logits"][veh_active]
+                if self.use_logit_adjust and self.training and not validate:
+                    with torch.no_grad():
+                        batch_p = y_type[veh_active].mean(dim=0).clamp(1e-3, 1.0 - 1e-3)
+                        self.ema_type_prior.mul_(1.0 - self._ema_momentum).add_(batch_p, alpha=self._ema_momentum)
+                        p_t = self.ema_type_prior.clamp(1e-3, 1.0 - 1e-3)
+                        type_bias = self.logit_adjust_tau * torch.log(p_t / (1.0 - p_t))
+                    type_logits_act = type_logits_act + type_bias.unsqueeze(0)
+                loss_obj_type = self.obj_cond_bce(type_logits_act, y_type[veh_active])
             else:
                 loss_obj_type = aux["veh_type_logits"].sum() * 0.0
 
@@ -356,7 +374,23 @@ class ActionSlotLoss(nn.Module):
                 y_group_veh = torch.maximum(y_veh[:, :, 1], y_veh[:, :, 3])   # c+ or b+
                 y_card_veh = torch.stack([y_single_veh, y_group_veh], dim=-1)  # (B, 12, 2)
                 y_card = torch.cat([y_card_veh, y_ped], dim=1)                 # (B, 20, 2) [single, group+]
-                loss_obj_card = self.obj_cond_bce(aux["card_logits"][all_active], y_card[all_active])
+                card_logits_in = aux["card_logits"]
+                if self.use_logit_adjust and self.training and not validate:
+                    with torch.no_grad():
+                        if veh_active.any():
+                            bp_v = y_card_veh[veh_active].mean(dim=0).clamp(1e-3, 1.0 - 1e-3)
+                            self.ema_card_prior[0].mul_(1.0 - self._ema_momentum).add_(bp_v, alpha=self._ema_momentum)
+                        if ped_active.any():
+                            bp_p = y_ped[ped_active].mean(dim=0).clamp(1e-3, 1.0 - 1e-3)
+                            self.ema_card_prior[1].mul_(1.0 - self._ema_momentum).add_(bp_p, alpha=self._ema_momentum)
+                        p_c = self.ema_card_prior.clamp(1e-3, 1.0 - 1e-3)
+                        log_p_c = self.logit_adjust_tau * torch.log(p_c / (1.0 - p_c))  # (2, 2)
+                        card_bias = torch.cat([
+                            log_p_c[0].view(1, 1, 2).expand(1, 12, 2),
+                            log_p_c[1].view(1, 1, 2).expand(1, 8, 2),
+                        ], dim=1)  # (1, 20, 2)
+                    card_logits_in = card_logits_in + card_bias
+                loss_obj_card = self.obj_cond_bce(card_logits_in[all_active], y_card[all_active])
             else:
                 loss_obj_card = aux["card_logits"].sum() * 0.0
 
@@ -389,7 +423,16 @@ class ActionSlotLoss(nn.Module):
                 actor_loss = self.actor_loss_reduce(pred_actor, targets)
             else:
                 # Allocated_Head / FactorizedMotionObjectHead: (B, 64)
-                actor_loss = self.actor_loss(pred_actor, actor.float())
+                actor_logits_for_loss = pred_actor
+                if self.use_logit_adjust and self.training and not validate:
+                    with torch.no_grad():
+                        batch_ap = actor.float().mean(dim=0).clamp(1e-3, 1.0 - 1e-3)
+                        self.ema_actor_prior.mul_(1.0 - self._ema_momentum).add_(batch_ap, alpha=self._ema_momentum)
+                        p_a = self.ema_actor_prior.clamp(1e-3, 1.0 - 1e-3)
+                        log_odds_a = torch.log(p_a / (1.0 - p_a))
+                        centered_adj = self.logit_adjust_tau * (log_odds_a - log_odds_a.mean())
+                    actor_logits_for_loss = pred_actor + centered_adj.unsqueeze(0)
+                actor_loss = self.actor_loss(actor_logits_for_loss, actor.float())
 
             attention_loss = self.attn_loss(pred['attn'].float(), label, validate)
 
@@ -401,6 +444,6 @@ class ActionSlotLoss(nn.Module):
             factorized_aux = pred.get("factorized_aux")
             if factorized_aux is not None:
                 aux_fp32 = {k: (v.float() if isinstance(v, torch.Tensor) else v) for k, v in factorized_aux.items()}
-                loss |= self._factorized_losses(aux_fp32, actor, label['ego'])
+                loss |= self._factorized_losses(aux_fp32, actor, label['ego'], validate=validate)
 
             return loss

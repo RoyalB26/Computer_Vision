@@ -186,6 +186,8 @@ class ActionSlotModel(BaseModel):
             deconf_cf_weight=float(kwargs.get('deconf_cf_weight', 0.1)),
             deconf_orth_weight=float(kwargs.get('deconf_orth_weight', 0.1)),
             deconf_ego_var_weight=float(kwargs.get('deconf_ego_var_weight', 0.2)),
+            use_logit_adjust=bool(kwargs.get('use_logit_adjust', False)),
+            logit_adjust_tau=float(kwargs.get('logit_adjust_tau', 0.5)),
         )
 
         self.use_yolo_v_inject = bool(kwargs.get('use_yolo_v_inject', False))
