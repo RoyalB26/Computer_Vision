@@ -57,8 +57,8 @@ data:
     dataset:
       type: "VisDroneKaggleRAMDataset"
       data_root: "/kaggle/working/train_data.lmdb"
-      ram_mode: "auto"
-      ram_limit_gb: 8.5
+      ram_mode: "jpeg"
+      ram_limit_gb: 1.5
       return_uint8: true
       seed: 42
       num_classes: 10
@@ -73,15 +73,15 @@ data:
     batch_size: 8
     shuffle: true
     num_workers: 2
-    prefetch_factor: 4
+    prefetch_factor: 2
     persistent_workers: true
     pin_memory: true
   val:
     dataset:
       type: "VisDroneKaggleRAMDataset"
       data_root: "/kaggle/working/val_data.lmdb"
-      ram_mode: "auto"
-      ram_limit_gb: 8.5
+      ram_mode: "jpeg"
+      ram_limit_gb: 1.5
       return_uint8: true
       seed: 42
       num_classes: 10

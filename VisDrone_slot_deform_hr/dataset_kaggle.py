@@ -39,8 +39,8 @@ class VisDroneKaggleRAMDataset(VisDroneDualResLMDBDataset):
         self,
         *args,
         ram_mode: str = "auto",        # "auto" | "uint8" | "jpeg"
-        ram_limit_gb: float = 8.5,     # Max raw uint8 tensor size per DDP rank before using JPEG-in-RAM
-        jpeg_quality: int = 95,
+        ram_limit_gb: float = 1.5,     # Safe for 2-rank DDP + workers on 30GB Kaggle
+        jpeg_quality: int = 92,
         return_uint8: bool = True,
         **kwargs,
     ):
@@ -55,7 +55,8 @@ class VisDroneKaggleRAMDataset(VisDroneDualResLMDBDataset):
         self.return_uint8 = bool(return_uint8)
 
         self._k_uint8_imgs: Optional[torch.Tensor] = None
-        self._k_jpegs: Optional[List[bytes]] = None
+        self._k_jpeg_buf: Optional[torch.Tensor] = None
+        self._k_jpeg_offsets: Optional[torch.Tensor] = None
         self._k_targets: Optional[List[Dict[str, Any]]] = None
 
         if len(self.data_infos) > 0:
@@ -128,13 +129,29 @@ class VisDroneKaggleRAMDataset(VisDroneDualResLMDBDataset):
             buf.share_memory_()
             self._k_uint8_imgs = buf
         else:
-            self._k_jpegs = jpegs
+            # Pack all JPEG bytes into a single shared-memory ByteTensor so forkserver workers
+            # share 1 copy per rank with ZERO pickle duplication!
+            offsets = torch.zeros(n + 1, dtype=torch.int64)
+            total_bytes = 0
+            for i, jb in enumerate(jpegs):
+                total_bytes += len(jb)
+                offsets[i + 1] = total_bytes
+            flat_buf = torch.empty(total_bytes, dtype=torch.uint8)
+            flat_np = flat_buf.numpy()
+            for i, jb in enumerate(jpegs):
+                s, e = int(offsets[i].item()), int(offsets[i + 1].item())
+                flat_np[s:e] = np.frombuffer(jb, dtype=np.uint8)
+            del jpegs
+            flat_buf.share_memory_()
+            offsets.share_memory_()
+            self._k_jpeg_buf = flat_buf
+            self._k_jpeg_offsets = offsets
         self._k_targets = targets
 
         if rank == 0:
-            if self._k_jpegs is not None:
-                mb = sum(len(b) for b in self._k_jpegs) / (1024.0 ** 2)
-                print(f"[VisDroneKaggleRAMDataset] Cached {n} pre-resized JPEGs in RAM ({mb:.1f} MB).")
+            if self._k_jpeg_buf is not None:
+                mb = self._k_jpeg_buf.numel() / (1024.0 ** 2)
+                print(f"[VisDroneKaggleRAMDataset] Cached {n} pre-resized JPEGs in shared RAM ({mb:.1f} MB).")
             else:
                 print(f"[VisDroneKaggleRAMDataset] Cached {n} uint8 RGB tensors in shared RAM.")
 
@@ -151,8 +168,10 @@ class VisDroneKaggleRAMDataset(VisDroneDualResLMDBDataset):
         if self._k_uint8_imgs is not None:
             return self._k_uint8_imgs[idx].numpy().copy(), target
 
-        img_bytes = self._k_jpegs[idx]
-        bgr = cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        s = int(self._k_jpeg_offsets[idx].item())
+        e = int(self._k_jpeg_offsets[idx + 1].item())
+        img_np = self._k_jpeg_buf[s:e].numpy()
+        bgr = cv2.imdecode(img_np, cv2.IMREAD_COLOR)
         if bgr is None:
             return np.zeros((h, w, 3), dtype=np.uint8), target
         if bgr.shape[0] != h or bgr.shape[1] != w:
