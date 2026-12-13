@@ -56,6 +56,7 @@ class BaseTrainer:
         use_accelerate: bool = False,
         log_interval: int = 20,
         accumulate: int = 1,
+        find_unused_parameters: bool = True,
     ):
         self.use_tqdm = use_tqdm
         world_size_env = int(os.environ.get("WORLD_SIZE", "1"))
@@ -73,7 +74,7 @@ class BaseTrainer:
                     "  pip install accelerate"
                 )
             ddp_kwargs = DistributedDataParallelKwargs(
-                find_unused_parameters=True,
+                find_unused_parameters=bool(find_unused_parameters),
                 gradient_as_bucket_view=False,
             )
             self.accelerator = Accelerator(

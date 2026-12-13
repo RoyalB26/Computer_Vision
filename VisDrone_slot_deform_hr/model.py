@@ -21,6 +21,18 @@ from .slot_guidance import SlotGuidanceLoss, SlotGuidanceModule
 from .deformable_sampler import DeformableHRPatchSampler
 
 
+def _gpu_normalize_and_aug(inputs: torch.Tensor, is_train: bool) -> torch.Tensor:
+    """Convert uint8 CHW batch to float32 [0, 1] on GPU + ultra-fast batched photometric jitter."""
+    x = inputs.float().div_(255.0) if inputs.dtype == torch.uint8 else inputs
+    if is_train and x.shape[0] > 0:
+        bs = x.shape[0]
+        # Per-image brightness/contrast & channel gain jitter on GPU (<0.2ms)
+        gain = torch.empty((bs, 3, 1, 1), device=x.device, dtype=x.dtype).uniform_(0.85, 1.15)
+        bias = torch.empty((bs, 1, 1, 1), device=x.device, dtype=x.dtype).uniform_(-0.06, 0.06)
+        x = (x * gain + bias).clamp_(0.0, 1.0)
+    return x
+
+
 @MODELS.register_module(name="BaselineYOLO11", force=True)
 class BaselineYOLO11(VisDroneYOLO11):
     """Clean YOLOv11 baseline supporting optional on-GPU resize to `backbone_size`."""
@@ -37,8 +49,11 @@ class BaselineYOLO11(VisDroneYOLO11):
         return inputs, (h, w)
 
     def forward_train(self, inputs: torch.Tensor, targets=None, **kwargs):
-        x, _ = self._maybe_resize(inputs)
+        x, _ = self._maybe_resize(_gpu_normalize_and_aug(inputs, is_train=True))
         return super().forward_train(x, targets=targets, **kwargs)
+
+    def forward_train(self, inputs: torch.Tensor, targets=None, **kwargs):
+        return super().forward_train(_gpu_normalize_and_aug(inputs, is_train=True), targets=targets, **kwargs)
 
     def predict(
         self,
@@ -49,6 +64,8 @@ class BaselineYOLO11(VisDroneYOLO11):
         output_format: str = "xyxy",
         **kwargs,
     ) -> List[Dict[str, torch.Tensor]]:
+        inputs = _gpu_normalize_and_aug(inputs, is_train=False)
+        inputs = _gpu_normalize_and_aug(inputs, is_train=False)
         in_h, in_w = int(inputs.shape[2]), int(inputs.shape[3])
         x, (lr_h, lr_w) = self._maybe_resize(inputs)
         dets = super().predict(
@@ -107,6 +124,9 @@ class SAHIYOLO11(VisDroneYOLO11):
 
         return [(x, y, min(x + sw, img_w), min(y + sh, img_h)) for y in ys for x in xs]
 
+    def forward_train(self, inputs: torch.Tensor, targets=None, **kwargs):
+        return super().forward_train(_gpu_normalize_and_aug(inputs, is_train=True), targets=targets, **kwargs)
+
     def predict(
         self,
         inputs: torch.Tensor,
@@ -116,6 +136,7 @@ class SAHIYOLO11(VisDroneYOLO11):
         output_format: str = "xyxy",
         **kwargs,
     ) -> List[Dict[str, torch.Tensor]]:
+        inputs = _gpu_normalize_and_aug(inputs, is_train=False)
         c_th = conf_threshold if conf_threshold is not None else self.conf_threshold
         n_th = nms_threshold if nms_threshold is not None else self.postprocess_iou_threshold
         m_det = max_det if max_det is not None else self.max_det
@@ -329,6 +350,7 @@ class SlotDeformHRYOLO11(VisDroneYOLO11):
         return decoded_xyxy, anchors_p, strides_p
 
     def forward_train(self, inputs: torch.Tensor, targets=None, **kwargs) -> Dict[str, torch.Tensor]:
+        inputs = _gpu_normalize_and_aug(inputs, is_train=True)
         feats, boxes_raw, scores_raw, slot_info, lr_size = self.forward_features_and_head(inputs)
         decoded_xyxy, anchor_points, stride_tensor = self._decode_boxes(feats, boxes_raw)
 
@@ -378,6 +400,7 @@ class SlotDeformHRYOLO11(VisDroneYOLO11):
         was_training = self.training
         self.eval()
         with torch.no_grad():
+            inputs = _gpu_normalize_and_aug(inputs, is_train=False)
             bs, _, in_h, in_w = inputs.shape
             feats, boxes_raw, scores_raw, slot_info, (lr_h, lr_w) = self.forward_features_and_head(
                 inputs,

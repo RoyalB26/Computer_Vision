@@ -10,6 +10,7 @@ tqdm: true
 custom_imports:
   - "VisDrone_slot_deform_hr.model"
   - "VisDrone_slot_deform_hr.evaluator"
+  - "VisDrone_slot_deform_hr.dataset_kaggle"
   - "VisDrone_deformable_slot.dataset"
   - "VisDrone_yolov11.loss"
   - "VisDrone_yolov11.metrics"
@@ -31,9 +32,11 @@ model:
 data:
   train:
     dataset:
-      type: "VisDroneDualResLMDBDataset"
+      type: "VisDroneKaggleRAMDataset"
       data_root: "/kaggle/working/train_data.lmdb"
-      cache_images: null
+      ram_mode: "auto"
+      ram_limit_gb: 8.5
+      return_uint8: true
       seed: 42
       num_classes: 10
       include_boxes: true
@@ -47,12 +50,16 @@ data:
     batch_size: 8
     shuffle: true
     num_workers: 2
+    prefetch_factor: 4
+    persistent_workers: true
     pin_memory: true
   val:
     dataset:
-      type: "VisDroneDualResLMDBDataset"
+      type: "VisDroneKaggleRAMDataset"
       data_root: "/kaggle/working/val_data.lmdb"
-      cache_images: null
+      ram_mode: "auto"
+      ram_limit_gb: 8.5
+      return_uint8: true
       seed: 42
       num_classes: 10
       include_boxes: true
@@ -64,6 +71,7 @@ data:
     batch_size: 8
     shuffle: false
     num_workers: 2
+    prefetch_factor: 2
     pin_memory: true
 
 optimizer:
@@ -88,6 +96,7 @@ train_cfg:
   use_amp: true
   accumulate: 2
   log_interval: 50000
+  find_unused_parameters: false
 
 hooks:
   - type: "WarmupLRHook"

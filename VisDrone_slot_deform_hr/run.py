@@ -12,9 +12,10 @@ root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
-import VisDrone_slot_deform_hr.model      # noqa: F401
-import VisDrone_slot_deform_hr.evaluator  # noqa: F401
-import VisDrone_deformable_slot.dataset   # noqa: F401
+import VisDrone_slot_deform_hr.model           # noqa: F401
+import VisDrone_slot_deform_hr.evaluator       # noqa: F401
+import VisDrone_slot_deform_hr.dataset_kaggle  # noqa: F401
+import VisDrone_deformable_slot.dataset        # noqa: F401
 import VisDrone_yolov11.loss              # noqa: F401
 import VisDrone_yolov11.metrics           # noqa: F401
 

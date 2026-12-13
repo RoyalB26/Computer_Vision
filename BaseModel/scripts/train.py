@@ -178,6 +178,7 @@ def main():
 
     use_tqdm = args.tqdm or getattr(cfg, "tqdm", False)
     use_accelerate = args.accelerate or getattr(cfg, "accelerate", False)
+    find_unused = train_cfg.get("find_unused_parameters", True)
 
     trainer = BaseTrainer(
         model=model,
@@ -198,6 +199,7 @@ def main():
         logger=logger,
         use_tqdm=use_tqdm,
         use_accelerate=use_accelerate,
+        find_unused_parameters=find_unused,
     )
     trainer.cfg_dict = cfg.to_dict()
 
