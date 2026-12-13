@@ -52,9 +52,6 @@ class BaselineYOLO11(VisDroneYOLO11):
         x, _ = self._maybe_resize(_gpu_normalize_and_aug(inputs, is_train=True))
         return super().forward_train(x, targets=targets, **kwargs)
 
-    def forward_train(self, inputs: torch.Tensor, targets=None, **kwargs):
-        return super().forward_train(_gpu_normalize_and_aug(inputs, is_train=True), targets=targets, **kwargs)
-
     def predict(
         self,
         inputs: torch.Tensor,
@@ -64,7 +61,6 @@ class BaselineYOLO11(VisDroneYOLO11):
         output_format: str = "xyxy",
         **kwargs,
     ) -> List[Dict[str, torch.Tensor]]:
-        inputs = _gpu_normalize_and_aug(inputs, is_train=False)
         inputs = _gpu_normalize_and_aug(inputs, is_train=False)
         in_h, in_w = int(inputs.shape[2]), int(inputs.shape[3])
         x, (lr_h, lr_w) = self._maybe_resize(inputs)

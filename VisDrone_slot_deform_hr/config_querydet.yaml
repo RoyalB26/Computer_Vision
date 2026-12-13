@@ -1,0 +1,104 @@
+# ==============================================================================
+# Local Config: QueryDetYOLO11 (Cascade Sparse Query-Guided P2 — QueryDet/CEASC)
+# ==============================================================================
+work_dir: "./work_dirs/visdrone_slot_deform_hr_querydet"
+device: "cuda"
+seed: 42
+tqdm: true
+
+custom_imports:
+  - "VisDrone_slot_deform_hr.model"
+  - "VisDrone_slot_deform_hr.competitors"
+  - "VisDrone_slot_deform_hr.evaluator"
+  - "VisDrone_deformable_slot.dataset"
+  - "VisDrone_yolov11.loss"
+  - "VisDrone_yolov11.metrics"
+
+model:
+  type: "QueryDetYOLO11"
+  num_classes: 10
+  pretrained: "yolo11n.pt"
+  backbone_size: 960
+  num_queries: 192
+  query_loss_weight: 0.5
+  small_area_thresh: 1024.0
+  box_weight: 7.5
+  cls_weight: 1.0
+  dfl_weight: 1.5
+  focal_alpha: -1.0
+  focal_gamma: 0.0
+  conf_threshold: 0.05
+  nms_threshold: 0.5
+  max_det: 300
+
+data:
+  train:
+    dataset:
+      type: "VisDroneDualResLMDBDataset"
+      data_root: "D:/apps/Datasets/VisDrone/train_data.lmdb"
+      cache_images: null
+      seed: 42
+      num_classes: 10
+      include_boxes: true
+      augment: true
+      mosaic_prob: 0.35
+      mosaic_rare_prob: 0.75
+      pipeline:
+        - type: "Resize"
+          size: [1280, 1280]
+        - type: "ToTensor"
+    batch_size: 8
+    shuffle: true
+    num_workers: 4
+    pin_memory: true
+  val:
+    dataset:
+      type: "VisDroneDualResLMDBDataset"
+      data_root: "D:/apps/Datasets/VisDrone/val_data.lmdb"
+      cache_images: null
+      seed: 42
+      num_classes: 10
+      include_boxes: true
+      augment: false
+      pipeline:
+        - type: "Resize"
+          size: [1280, 1280]
+        - type: "ToTensor"
+    batch_size: 8
+    shuffle: false
+    num_workers: 2
+    pin_memory: true
+
+optimizer:
+  type: "AdamW"
+  lr: 0.0012
+  weight_decay: 0.001
+
+lr_scheduler:
+  type: "CosineAnnealingLR"
+  T_max: 100
+  eta_min: 0.00001
+
+metrics:
+  mAP:
+    type: "VisDroneMAP"
+    num_classes: 10
+
+train_cfg:
+  max_epochs: 100
+  val_interval: 10
+  grad_clip: 10.0
+  use_amp: true
+  accumulate: 2
+
+hooks:
+  - type: "WarmupLRHook"
+    warmup_epochs: 3
+    start_factor: 0.05
+    disable_mosaic_warmup: true
+  - type: "CloseMosaicHook"
+    close_epochs: 15
+  - type: "CheckpointHook"
+    interval: 5
+    save_best: "mAP_50"
+    mode: "max"

@@ -241,6 +241,7 @@ class SlotDeformHRAblationEvaluator(BaseComponentEvaluator):
         cfg: Optional[Dict[str, Any]] = None,
         baseline_model: Optional[torch.nn.Module] = None,
         sahi_model: Optional[torch.nn.Module] = None,
+        extra_models: Optional[Dict[str, torch.nn.Module]] = None,
         hr_size: Tuple[int, int] = (1280, 1280),
         conf_thres: float = 0.001,
         iou_thres: float = 0.50,
@@ -260,6 +261,7 @@ class SlotDeformHRAblationEvaluator(BaseComponentEvaluator):
         )
         self.baseline_model = baseline_model
         self.sahi_model = sahi_model
+        self.extra_models: Dict[str, torch.nn.Module] = dict(extra_models or {})
         self.hr_size = (int(hr_size[0]), int(hr_size[1]))
         self.conf_thres = float(conf_thres)
         self.iou_thres = float(iou_thres)
@@ -389,6 +391,12 @@ class SlotDeformHRAblationEvaluator(BaseComponentEvaluator):
             table1.append({"model": "SAHI (Sliced YOLOv11n)", **m})
             per_cls_map["SAHI"] = pc
 
+        for tag, emdl in self.extra_models.items():
+            self.logger.info(f"[Table 1] Evaluating {tag} checkpoint...")
+            m, pc = self._run_model_pass(emdl, samples)
+            table1.append({"model": tag, **m})
+            per_cls_map[tag] = pc
+
         if self.model is not None:
             self.logger.info("[Table 1] Evaluating Proposed (Slot-Guided Deformable HR) checkpoint...")
             m, pc = self._run_model_pass(self.model, samples, collect_patch_stats=True)
@@ -438,11 +446,11 @@ class SlotDeformHRAblationEvaluator(BaseComponentEvaluator):
 
         # Table 5: Per-Class AP50 side-by-side
         table5: List[Dict[str, Any]] = []
+        ordered_tags = [t for t in ("Baseline", "SAHI", *self.extra_models.keys(), "Proposed") if t in per_cls_map]
         for cid, cname in enumerate(VISDRONE_CLASSES):
             row: Dict[str, Any] = {"class_id": cid, "class_name": cname}
-            for tag in ("Baseline", "SAHI", "Proposed"):
-                if tag in per_cls_map:
-                    row[f"AP50_{tag}"] = per_cls_map[tag].get(cid, 0.0)
+            for tag in ordered_tags:
+                row[f"AP50_{tag}"] = per_cls_map[tag].get(cid, 0.0)
             table5.append(row)
 
         return {
@@ -518,10 +526,9 @@ class SlotDeformHRAblationEvaluator(BaseComponentEvaluator):
             ["K", "mAP50", "mAP50_tiny", "mAP50_small", "tiny_gt_cov_pct", "latency_ms", "FPS"],
         ))
         md.append("\n## Table 5. Per-Class AP50 Comparison\n")
-        md.append(_md_table(
-            summary.get("table5_per_class_ap50", []),
-            ["class_name", "AP50_Baseline", "AP50_SAHI", "AP50_Proposed"],
-        ))
+        t5_rows = summary.get("table5_per_class_ap50", [])
+        t5_cols = ["class_name"] + [k for k in (t5_rows[0].keys() if t5_rows else []) if k.startswith("AP50_")]
+        md.append(_md_table(t5_rows, t5_cols))
 
         report_path = os.path.join(self.output_dir, "ablation_report.md")
         with open(report_path, "w", encoding="utf-8") as f:
@@ -537,6 +544,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--baseline-ckpt", type=str, default=None)
     p.add_argument("--sahi-config", type=str, default=None)
     p.add_argument("--sahi-ckpt", type=str, default=None)
+    p.add_argument("--querydet-config", type=str, default=None)
+    p.add_argument("--querydet-ckpt", type=str, default=None)
+    p.add_argument("--p2dense-config", type=str, default=None)
+    p.add_argument("--p2dense-ckpt", type=str, default=None)
+    p.add_argument("--cluster-config", type=str, default=None)
+    p.add_argument("--cluster-ckpt", type=str, default=None)
     p.add_argument("--out-dir", type=str, default="work_dirs/ablation_paper_eval")
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--max-images", type=int, default=0, help="0 = full validation set")
@@ -547,6 +560,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     import VisDrone_slot_deform_hr.model  # noqa: F401
+    import VisDrone_slot_deform_hr.competitors  # noqa: F401
     import VisDrone_deformable_slot.dataset  # noqa: F401
 
     args = parse_args()
@@ -554,6 +568,7 @@ def main() -> None:
 
     proposed_mdl, ref_cfg = (None, None)
     baseline_mdl, sahi_mdl = None, None
+    extra_models: Dict[str, torch.nn.Module] = {}
 
     if args.proposed_config:
         proposed_mdl, ref_cfg = _load_model_from_cfg_ckpt(args.proposed_config, args.proposed_ckpt, device)
@@ -563,6 +578,15 @@ def main() -> None:
     if args.sahi_config:
         sahi_mdl, s_cfg = _load_model_from_cfg_ckpt(args.sahi_config, args.sahi_ckpt, device)
         ref_cfg = ref_cfg or s_cfg
+    for tag, cfg_p, ckpt_p in [
+        ("QueryDet", args.querydet_config, args.querydet_ckpt),
+        ("P2Dense", args.p2dense_config, args.p2dense_ckpt),
+        ("ClusterCrop", args.cluster_config, args.cluster_ckpt),
+    ]:
+        if cfg_p:
+            emdl, e_cfg = _load_model_from_cfg_ckpt(cfg_p, ckpt_p, device)
+            extra_models[tag] = emdl
+            ref_cfg = ref_cfg or e_cfg
 
     if ref_cfg is None:
         raise ValueError("Provide at least one config (--proposed-config, --baseline-config, or --sahi-config).")
@@ -574,6 +598,7 @@ def main() -> None:
         model=proposed_mdl,
         baseline_model=baseline_mdl,
         sahi_model=sahi_mdl,
+        extra_models=extra_models,
         dataset=val_ds,
         device=device,
         output_dir=args.out_dir,
