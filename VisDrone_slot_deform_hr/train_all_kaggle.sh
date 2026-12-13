@@ -27,18 +27,14 @@ run_train() {
   fi
 }
 
-# echo "======================================================================"
-# echo "[1/4] Training Baseline (YOLOv11n) on ${NPROC} GPU(s) ..."
-# echo "======================================================================"
-# run_train "VisDrone_slot_deform_hr/config_baseline_kaggle.yaml"
+echo "======================================================================"
+echo "[1/4] Training Baseline (YOLOv11n) on ${NPROC} GPU(s) ..."
+echo "======================================================================"
+run_train "VisDrone_slot_deform_hr/config_baseline_kaggle.yaml"
+
 
 echo "======================================================================"
-echo "[2/4] Training SAHI (YOLOv11n @ 640x640) on ${NPROC} GPU(s) ..."
-echo "======================================================================"
-run_train "VisDrone_slot_deform_hr/config_sahi_kaggle.yaml"
-
-echo "======================================================================"
-echo "[3/4] Training Proposed (Slot-Guided Deformable HR) on ${NPROC} GPU(s) ..."
+echo "[2/4] Training Proposed (Slot-Guided Deformable HR) on ${NPROC} GPU(s) ..."
 echo "======================================================================"
 run_train "VisDrone_slot_deform_hr/config_proposed_kaggle.yaml"
 
@@ -53,9 +49,9 @@ pick_ckpt() {
   fi
 }
 
-# BASE_CKPT="$(pick_ckpt "${REPO_ROOT}/work_dirs/visdrone_slot_deform_hr_baseline_kaggle")"
+BASE_CKPT="$(pick_ckpt "${REPO_ROOT}/work_dirs/visdrone_slot_deform_hr_baseline_kaggle")"
 # SAHI_CKPT="$(pick_ckpt "${REPO_ROOT}/work_dirs/visdrone_slot_deform_hr_sahi_kaggle")"
-# PROP_CKPT="$(pick_ckpt "${REPO_ROOT}/work_dirs/visdrone_slot_deform_hr_proposed_kaggle")"
+PROP_CKPT="$(pick_ckpt "${REPO_ROOT}/work_dirs/visdrone_slot_deform_hr_proposed_kaggle")"
 
 # echo "======================================================================"
 # echo "[4/4] Running 3-Checkpoint Ablation Evaluator ..."

@@ -80,7 +80,7 @@ class SlotGuidanceModule(nn.Module):
         self.norm_slots = nn.LayerNorm(slot_dim)
         self.to_q = nn.Linear(slot_dim, slot_dim, bias=False)
         self.to_k = nn.Linear(slot_dim, slot_dim, bias=False)
-        self.to_v = nn.Linear(slot_dim, slot_dim, bias=False)
+        self.to_v = nn.Linear(slot_dim, slot_dim, bias=False) if self.num_iters > 1 else None
         if self.use_cosine_attn:
             self.logit_scale = nn.Parameter(torch.tensor(math.log(10.0), dtype=torch.float32))
         else:
@@ -126,7 +126,7 @@ class SlotGuidanceModule(nn.Module):
         with torch.amp.autocast(device_type=tokens.device.type, enabled=False):
             x = self.norm_input(tokens.float())
             k = self.to_k(x)  # (B, N, D)
-            v = self.to_v(x)  # (B, N, D)
+            v = self.to_v(x) if self.to_v is not None else None  # (B, N, D)
             if self.use_cosine_attn:
                 k_norm = F.normalize(k, dim=-1)
                 scale = self.logit_scale.exp().clamp(max=30.0)

@@ -333,10 +333,12 @@ class DeformableHRPatchSampler(nn.Module):
         zero = torch.tensor(0.0, device=device, dtype=torch.float32)
 
         bs, max_m, _ = gt_bboxes.shape
+        zero_geom = 0.0 * (centers_xy.sum() + radii_xy.sum())
+        zero_cls = 0.0 * patch_info["patch_cls_logits"].sum() if "patch_cls_logits" in patch_info else zero
         if max_m == 0:
-            out = {"loss_patch": zero, "loss_patch_offset": zero, "loss_patch_scale": zero}
+            out = {"loss_patch": zero_geom, "loss_patch_offset": zero_geom, "loss_patch_scale": zero_geom}
             if "patch_cls_logits" in patch_info:
-                out["loss_patch_cls"] = zero
+                out["loss_patch_cls"] = zero_cls
             return out
 
         with torch.amp.autocast(device_type=device.type, enabled=False):
@@ -368,9 +370,9 @@ class DeformableHRPatchSampler(nn.Module):
             matched = best_d < 1e8
 
             if not matched.any():
-                out = {"loss_patch": zero, "loss_patch_offset": zero, "loss_patch_scale": zero}
+                out = {"loss_patch": zero_geom, "loss_patch_offset": zero_geom, "loss_patch_scale": zero_geom}
                 if "patch_cls_logits" in patch_info:
-                    out["loss_patch_cls"] = zero
+                    out["loss_patch_cls"] = zero_cls
                 return out
 
             m_idx2 = best_m.unsqueeze(-1).expand(-1, -1, 2)

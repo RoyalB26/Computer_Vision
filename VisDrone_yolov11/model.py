@@ -93,8 +93,8 @@ class VisDroneYOLO11(BaseModel):
         and receives positive anchors from Step 1 of Epoch 1 (eliminating P3 hibernation).
         """
         if focal_gamma <= 0.0:
-            # Uniform BCE prior (~0.0025 -> bias = -6.0): small initial loss_focal + instant P3 activation
-            bias_val = -6.0
+            # Uniform BCE prior (~1.2e-4 -> bias = -9.0): prevents Epoch 1-2 loss_focal explosion (~5500-7900)
+            bias_val = -9.0
         else:
             bias_val = -math.log((1.0 - prior_prob) / prior_prob)
 
