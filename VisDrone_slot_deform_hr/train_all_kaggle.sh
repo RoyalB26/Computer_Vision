@@ -27,10 +27,10 @@ run_train() {
   fi
 }
 
-echo "======================================================================"
-echo "[1/4] Training Baseline (YOLOv11n) on ${NPROC} GPU(s) ..."
-echo "======================================================================"
-run_train "VisDrone_slot_deform_hr/config_baseline_kaggle.yaml"
+# echo "======================================================================"
+# echo "[1/4] Training Baseline (YOLOv11n) on ${NPROC} GPU(s) ..."
+# echo "======================================================================"
+# run_train "VisDrone_slot_deform_hr/config_baseline_kaggle.yaml"
 
 echo "======================================================================"
 echo "[2/4] Training SAHI (YOLOv11n @ 640x640) on ${NPROC} GPU(s) ..."
@@ -53,24 +53,24 @@ pick_ckpt() {
   fi
 }
 
-BASE_CKPT="$(pick_ckpt "${REPO_ROOT}/work_dirs/visdrone_slot_deform_hr_baseline_kaggle")"
-SAHI_CKPT="$(pick_ckpt "${REPO_ROOT}/work_dirs/visdrone_slot_deform_hr_sahi_kaggle")"
-PROP_CKPT="$(pick_ckpt "${REPO_ROOT}/work_dirs/visdrone_slot_deform_hr_proposed_kaggle")"
+# BASE_CKPT="$(pick_ckpt "${REPO_ROOT}/work_dirs/visdrone_slot_deform_hr_baseline_kaggle")"
+# SAHI_CKPT="$(pick_ckpt "${REPO_ROOT}/work_dirs/visdrone_slot_deform_hr_sahi_kaggle")"
+# PROP_CKPT="$(pick_ckpt "${REPO_ROOT}/work_dirs/visdrone_slot_deform_hr_proposed_kaggle")"
 
-echo "======================================================================"
-echo "[4/4] Running 3-Checkpoint Ablation Evaluator ..."
-echo "  - Baseline: ${BASE_CKPT}"
-echo "  - SAHI:     ${SAHI_CKPT}"
-echo "  - Proposed: ${PROP_CKPT}"
-echo "======================================================================"
+# echo "======================================================================"
+# echo "[4/4] Running 3-Checkpoint Ablation Evaluator ..."
+# echo "  - Baseline: ${BASE_CKPT}"
+# echo "  - SAHI:     ${SAHI_CKPT}"
+# echo "  - Proposed: ${PROP_CKPT}"
+# echo "======================================================================"
 
-python VisDrone_slot_deform_hr/evaluator.py \
-  --proposed-config VisDrone_slot_deform_hr/config_proposed_kaggle.yaml \
-  --proposed-ckpt "${PROP_CKPT}" \
-  --baseline-config VisDrone_slot_deform_hr/config_baseline_kaggle.yaml \
-  --baseline-ckpt "${BASE_CKPT}" \
-  --sahi-config VisDrone_slot_deform_hr/config_sahi_kaggle.yaml \
-  --sahi-ckpt "${SAHI_CKPT}" \
-  --out-dir "${REPO_ROOT}/work_dirs/ablation_paper_eval_kaggle"
+# python VisDrone_slot_deform_hr/evaluator.py \
+#   --proposed-config VisDrone_slot_deform_hr/config_proposed_kaggle.yaml \
+#   --proposed-ckpt "${PROP_CKPT}" \
+#   --baseline-config VisDrone_slot_deform_hr/config_baseline_kaggle.yaml \
+#   --baseline-ckpt "${BASE_CKPT}" \
+#   --sahi-config VisDrone_slot_deform_hr/config_sahi_kaggle.yaml \
+#   --sahi-ckpt "${SAHI_CKPT}" \
+#   --out-dir "${REPO_ROOT}/work_dirs/ablation_paper_eval_kaggle"
 
-echo "[DONE] All 3 models trained and ablation report saved to: work_dirs/ablation_paper_eval_kaggle"
+# echo "[DONE] All 3 models trained and ablation report saved to: work_dirs/ablation_paper_eval_kaggle"
