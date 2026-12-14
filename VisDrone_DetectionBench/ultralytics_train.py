@@ -41,7 +41,9 @@ def export_lmdb_split(lmdb_path: str, out_root: str, split: str) -> int:
     with env.begin(write=False) as txn:
         total = txn.stat()["entries"]
         cursor = txn.cursor()
-        for idx, (_, raw) in enumerate(tqdm(cursor, total=total, desc=f"Exporting {split}")):
+        for idx, (key_bytes, raw) in enumerate(tqdm(cursor, total=total, desc=f"Exporting {split}")):
+            if key_bytes.startswith(b"__"):
+                continue
             sample = pickle.loads(raw)
             filename = sample.get("filename", f"{split}_{idx:06d}.jpg")
             stem = os.path.splitext(os.path.basename(filename))[0]
@@ -87,14 +89,16 @@ def prepare_yolo_dataset(out_root: str, lmdb_paths: Dict[str, str]) -> str:
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Train YOLOv11n on VisDrone (DetectionBench / Ultralytics recipe)")
+    parser = argparse.ArgumentParser(description="Train YOLOv11n on VisDrone (exact dronefreak/visdrone-yolo11n recipe)")
     parser.add_argument("--export-dir", type=str, default="./work_dirs/visdrone_yolo_export", help="Directory for exported YOLO dataset")
     parser.add_argument("--weights", type=str, default="yolo11n.pt", help="Weights: 'yolo11n.pt', 'hf:dronefreak/visdrone-yolo11n', or local .pt")
-    parser.add_argument("--epochs", type=int, default=100, help="Training epochs (DetectionBench default: 100)")
-    parser.add_argument("--imgsz", type=int, default=1280, help="Image size (DetectionBench default: 1280)")
-    parser.add_argument("--batch", type=int, default=-1, help="Batch size (-1 for Ultralytics AutoBatch)")
-    parser.add_argument("--patience", type=int, default=25, help="Early stopping patience")
-    parser.add_argument("--lr0", type=float, default=0.01, help="Initial SGD learning rate")
+    parser.add_argument("--epochs", type=int, default=100, help="Training epochs (HF default: 100)")
+    parser.add_argument("--imgsz", type=int, default=1280, help="Image size (HF default: 1280)")
+    parser.add_argument("--batch", type=int, default=3, help="Batch size (HF default: 3, or -1 for AutoBatch)")
+    parser.add_argument("--patience", type=int, default=25, help="Early stopping patience (HF default: 25)")
+    parser.add_argument("--lr0", type=float, default=0.01, help="Initial SGD learning rate (HF default: 0.01)")
+    parser.add_argument("--workers", type=int, default=8, help="Dataloader workers (HF default: 8)")
+    parser.add_argument("--seed", type=int, default=0, help="Random seed (HF default: 0)")
     parser.add_argument("--device", type=str, default="0", help="CUDA device id or 'cpu'")
     parser.add_argument("--project", type=str, default="./work_dirs/ultralytics_visdrone", help="Ultralytics project output dir")
     parser.add_argument("--name", type=str, default="yolo11n_visdrone_1280", help="Run name")
@@ -119,21 +123,59 @@ def main():
         weights = hf_hub_download(repo_id=repo_id, filename="best.pt")
 
     model = YOLO(weights)
+    # Exact hyperparameters extracted from dronefreak/visdrone-yolo11n best.pt train_args
     model.train(
         data=data_yaml,
         epochs=args.epochs,
         imgsz=args.imgsz,
         batch=args.batch,
         patience=args.patience,
+        workers=args.workers,
+        seed=args.seed,
+        deterministic=True,
+        pretrained=True,
         optimizer="SGD",
         lr0=args.lr0,
+        lrf=0.01,
+        cos_lr=True,
+        momentum=0.937,
+        weight_decay=0.0005,
+        warmup_epochs=3.0,
+        warmup_momentum=0.8,
+        warmup_bias_lr=0.1,
+        nbs=64,
+        amp=True,
+        box=7.5,
+        cls=0.5,
+        dfl=1.5,
+        iou=0.7,
+        max_det=500,
+        # Exact DetectionBench augmentation recipe
+        mosaic=1.0,
+        close_mosaic=10,
+        hsv_h=0.015,
+        hsv_s=0.7,
+        hsv_v=0.4,
+        degrees=0.0,
+        translate=0.1,
+        scale=0.3,
+        shear=0.0,
+        perspective=0.0,
+        flipud=0.0,
+        fliplr=0.5,
+        mixup=0.0,
+        cutmix=0.0,
+        copy_paste=0.0,
+        erasing=0.4,
+        auto_augment="randaugment",
         device=args.device,
         project=args.project,
         name=args.name,
+        exist_ok=True,
     )
 
     if args.eval_test:
-        model.val(data=data_yaml, split="test", imgsz=args.imgsz, device=args.device)
+        model.val(data=data_yaml, split="test", imgsz=args.imgsz, iou=0.7, max_det=500, device=args.device)
 
 
 if __name__ == "__main__":

@@ -84,6 +84,9 @@ class VisDroneBenchLMDBDataset(BaseDataset):
         with self.env.begin(write=False) as txn:
             cursor = txn.cursor()
             for key_bytes in cursor.iternext(keys=True, values=False):
+                # Skip LMDB metadata keys such as b"__len__" or b"__keys__"
+                if key_bytes.startswith(b"__"):
+                    continue
                 keys.append({"lmdb_key": key_bytes})
         return keys
 
