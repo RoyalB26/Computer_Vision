@@ -407,18 +407,24 @@ class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
         }
 
         if targets is not None:
+            aux_scale = self.nbs if self.nbs > 0 else float(inputs.shape[0])
             gt_bboxes, gt_labels, mask_gt = _prepare_gt_xyxy(targets, lr_size, inputs.device)
             if self.slot_loss_weight > 0:
                 sl = self.slot_criterion(slot_info, gt_bboxes, gt_labels, mask_gt, lr_size)
-                out["loss"] = out["loss"] + self.slot_loss_weight * sl["loss_slot"]
+                out["loss"] = out["loss"] + aux_scale * self.slot_loss_weight * sl["loss_slot"]
                 out["loss_slot"] = sl["loss_slot"].detach()
+                out["loss_slot_fgbg"] = sl["loss_slot_fgbg"].detach()
+                out["loss_slot_cls"] = sl["loss_slot_cls"].detach()
+                out["loss_slot_ortho"] = sl["loss_slot_ortho"].detach()
             if "patch_info" in slot_info and (self.patch_loss_weight > 0 or self.patch_cls_loss_weight > 0):
                 pl = self.patch_sampler.compute_patch_loss(slot_info["patch_info"], gt_bboxes, gt_labels, mask_gt, lr_size)
                 if self.patch_loss_weight > 0:
-                    out["loss"] = out["loss"] + self.patch_loss_weight * pl["loss_patch"]
+                    out["loss"] = out["loss"] + aux_scale * self.patch_loss_weight * pl["loss_patch"]
                     out["loss_patch"] = pl["loss_patch"].detach()
+                    out["loss_patch_offset"] = pl["loss_patch_offset"].detach()
+                    out["loss_patch_scale"] = pl["loss_patch_scale"].detach()
                 if self.patch_cls_loss_weight > 0 and "loss_patch_cls" in pl:
-                    out["loss"] = out["loss"] + self.patch_cls_loss_weight * pl["loss_patch_cls"]
+                    out["loss"] = out["loss"] + aux_scale * self.patch_cls_loss_weight * pl["loss_patch_cls"]
                     out["loss_patch_cls"] = pl["loss_patch_cls"].detach()
 
         return out
@@ -659,7 +665,7 @@ class BenchQueryDetYOLO11n(VisDroneBenchYOLO11n):
             )
             pos_w = torch.tensor([4.0], device=device)
             loss_q = F.binary_cross_entropy_with_logits(q_logits.float(), q_tgt, pos_weight=pos_w)
-            out["loss"] = out["loss"] + self.query_loss_weight * loss_q
+            out["loss"] = out["loss"] + scale_factor * self.query_loss_weight * loss_q
             out["loss_query"] = loss_q.detach()
 
         return out
@@ -849,7 +855,8 @@ class BenchGFNetYOLO11n(VisDroneBenchYOLO11n):
 
         centers = self._propose_focus_centers(p3, p5)
         loss_cov, loss_div = self._compute_focus_policy_loss(centers, targets)
-        total_loss = total_loss + self.focus_cov_weight * loss_cov + self.focus_div_weight * loss_div
+        aux_scale = self.nbs if self.nbs > 0 else float(bs)
+        total_loss = total_loss + aux_scale * (self.focus_cov_weight * loss_cov + self.focus_div_weight * loss_div)
 
         return {
             "loss": total_loss,
@@ -1035,11 +1042,12 @@ class BenchClusterCropYOLO11n(VisDroneBenchYOLO11n):
         }
 
         if targets is not None and self.density_loss_weight > 0:
+            aux_scale = self.nbs if self.nbs > 0 else float(bs)
             d_logits = self.density_head(p3)
             gt_bboxes, _, mask_gt = _prepare_gt_xyxy(targets, lr_size, inputs.device)
             d_tgt = _build_p3_fg_mask(gt_bboxes, mask_gt, d_logits.shape[2], d_logits.shape[3], lr_size)
             loss_d = F.binary_cross_entropy_with_logits(d_logits.float(), d_tgt)
-            out["loss"] = out["loss"] + self.density_loss_weight * loss_d
+            out["loss"] = out["loss"] + aux_scale * self.density_loss_weight * loss_d
             out["loss_density"] = loss_d.detach()
 
         return out
