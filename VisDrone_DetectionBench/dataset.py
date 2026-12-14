@@ -79,6 +79,7 @@ class VisDroneBenchLMDBDataset(BaseDataset):
         ram_limit_gb: float = 1.5,
         jpeg_quality: int = 92,
         return_uint8: bool = False,
+        return_hwc: bool = False,
         test_mode: bool = False,
         **kwargs: Any,
     ):
@@ -99,6 +100,7 @@ class VisDroneBenchLMDBDataset(BaseDataset):
         self.ram_limit_gb = float(ram_limit_gb)
         self.jpeg_quality = int(jpeg_quality)
         self.return_uint8 = bool(return_uint8)
+        self.return_hwc = bool(return_hwc)
 
         self.env = None
         self.txn = None
@@ -442,7 +444,11 @@ class VisDroneBenchLMDBDataset(BaseDataset):
             rgb = self._random_erasing(rgb)
 
         if self.return_uint8:
-            img_tensor = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1)))  # uint8 (3, H, W)
+            if self.return_hwc:
+                # Zero-copy uint8 HWC tensor (GPU permutes HWC->CHW in <0.1ms!)
+                img_tensor = torch.from_numpy(rgb if rgb.flags["C_CONTIGUOUS"] else np.ascontiguousarray(rgb))
+            else:
+                img_tensor = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1)))  # uint8 (3, H, W)
         else:
             img_np = rgb.astype(np.float32) / 255.0
             img_tensor = torch.from_numpy(np.ascontiguousarray(img_np.transpose(2, 0, 1)))
@@ -456,7 +462,8 @@ class VisDroneBenchLMDBDataset(BaseDataset):
             labels_t = labels_t[valid]
 
         if self.augment and random.random() < self.hflip_prob:
-            img_tensor = torch.flip(img_tensor, dims=[2])
+            flip_dim = 1 if (self.return_uint8 and self.return_hwc) else 2
+            img_tensor = torch.flip(img_tensor, dims=[flip_dim])
             if len(boxes_t) > 0:
                 boxes_t[:, 0] = 1.0 - boxes_t[:, 0]
 

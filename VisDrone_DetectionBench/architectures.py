@@ -245,7 +245,8 @@ class BenchBaselineYOLO11n(VisDroneBenchYOLO11n):
         return inputs
 
     def forward_train(self, inputs: torch.Tensor, targets=None, **kwargs: Any) -> Dict[str, torch.Tensor]:
-        return super().forward_train(self._maybe_resize(self._prepare_inputs(inputs, is_train=False)), targets=targets, **kwargs)
+        x = self._maybe_resize(self._prepare_inputs(inputs, is_train=False))
+        return super().forward_train(x, targets=targets, **kwargs)
 
     @torch.no_grad()
     def forward_val(self, inputs: torch.Tensor, targets=None, **kwargs: Any) -> Dict[str, Any]:
@@ -390,7 +391,7 @@ class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
     def forward_train(self, inputs: torch.Tensor, targets=None, **kwargs: Any) -> Dict[str, torch.Tensor]:
         self.yolo_model.train()
         self._sync_criterion_device(inputs.device)
-        inputs = self._prepare_inputs(inputs, is_train=True)
+        inputs, targets = self._prepare_batch(inputs, targets, is_train=True)
 
         feats, boxes_raw, scores_raw, slot_info, lr_size = self.forward_features_and_head(inputs)
         batch = self._format_targets(targets, device=inputs.device)
@@ -588,7 +589,8 @@ class BenchQueryDetYOLO11n(VisDroneBenchYOLO11n):
         self.yolo_model.train()
         self._sync_criterion_device(inputs.device)
 
-        x_lr, lr_size = self._maybe_resize(self._prepare_inputs(inputs, is_train=True))
+        inputs, targets = self._prepare_batch(inputs, targets, is_train=True)
+        x_lr, lr_size = self._maybe_resize(inputs)
         feats, boxes_raw, scores_raw, ap_px, st_px, q_logits = self._forward_sparse_p2(x_lr)
 
         bs = x_lr.shape[0]
@@ -832,7 +834,8 @@ class BenchGFNetYOLO11n(VisDroneBenchYOLO11n):
         self.yolo_model.train()
         self._sync_criterion_device(inputs.device)
 
-        x_glance, _ = self._resize_glance(self._prepare_inputs(inputs, is_train=True))
+        inputs, targets = self._prepare_batch(inputs, targets, is_train=True)
+        x_glance, _ = self._resize_glance(inputs)
         _, p3, p4, p5 = _run_ultralytics_backbone_neck(self.yolo_model, x_glance)
         feats = [p3, p4, p5]
         head = self.yolo_model.model[-1]
@@ -1013,7 +1016,8 @@ class BenchClusterCropYOLO11n(VisDroneBenchYOLO11n):
         self.yolo_model.train()
         self._sync_criterion_device(inputs.device)
 
-        x_lr, lr_size = self._maybe_resize(self._prepare_inputs(inputs, is_train=True))
+        inputs, targets = self._prepare_batch(inputs, targets, is_train=True)
+        x_lr, lr_size = self._maybe_resize(inputs)
         _, p3, p4, p5 = _run_ultralytics_backbone_neck(self.yolo_model, x_lr)
         feats = [p3, p4, p5]
         head = self.yolo_model.model[-1]

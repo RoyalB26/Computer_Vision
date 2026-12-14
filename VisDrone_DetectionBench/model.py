@@ -1,13 +1,14 @@
 """YOLOv11n model wrapper for VisDrone_DetectionBench, inheriting BaseModel.model.BaseModel."""
 import os
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 
 from BaseModel.core import MODELS
 from BaseModel.model import BaseModel
+from .gpu_aug import GPUBatchAugmentor
 
 
 def _resolve_hf_weights(repo_id: str, filename: str = "best.pt") -> str:
@@ -71,6 +72,12 @@ class VisDroneBenchYOLO11n(BaseModel):
         nms_threshold: float = 0.7,
         max_det: int = 500,
         nbs: float = 64.0,
+        gpu_augment: bool = False,
+        gpu_mosaic_prob: float = 1.0,
+        gpu_scale: float = 0.3,
+        gpu_translate: float = 0.1,
+        gpu_hflip_prob: float = 0.5,
+        gpu_erasing: float = 0.4,
     ):
         super().__init__()
         from ultralytics import YOLO
@@ -87,6 +94,18 @@ class VisDroneBenchYOLO11n(BaseModel):
         self.nms_threshold = float(nms_threshold)
         self.max_det = int(max_det)
         self.nbs = float(nbs)
+        self.gpu_augmentor: Optional[GPUBatchAugmentor] = (
+            GPUBatchAugmentor(
+                mosaic_prob=gpu_mosaic_prob,
+                scale=gpu_scale,
+                translate=gpu_translate,
+                hflip_prob=gpu_hflip_prob,
+                erasing=gpu_erasing,
+                photometric=True,
+            )
+            if gpu_augment
+            else None
+        )
 
         # Build target nc=num_classes DetectionModel
         self.yolo_model = DetectionModel(model_cfg, nc=self.num_classes, verbose=False)
@@ -173,14 +192,25 @@ class VisDroneBenchYOLO11n(BaseModel):
             self.criterion.proj = self.criterion.proj.to(device)
 
     def _prepare_inputs(self, inputs: torch.Tensor, is_train: bool = False) -> torch.Tensor:
-        """Convert uint8 CHW batch to float32 [0, 1] on GPU + fast batched photometric jitter during training."""
-        x = inputs.float().div_(255.0) if inputs.dtype == torch.uint8 else inputs
-        if is_train and x.shape[0] > 0:
+        """Convert uint8 HWC/CHW batch to float32 [0, 1] CHW on GPU + fast batched photometric jitter."""
+        x = GPUBatchAugmentor.to_float_chw(inputs)
+        if is_train and self.gpu_augmentor is None and x.shape[0] > 0:
             bs = x.shape[0]
             gain = torch.empty((bs, 3, 1, 1), device=x.device, dtype=x.dtype).uniform_(0.85, 1.15)
             bias = torch.empty((bs, 1, 1, 1), device=x.device, dtype=x.dtype).uniform_(-0.06, 0.06)
             x = (x * gain + bias).clamp_(0.0, 1.0)
         return x
+
+    def _prepare_batch(
+        self,
+        inputs: torch.Tensor,
+        targets: Optional[List[Dict[str, Any]]],
+        is_train: bool = True,
+    ) -> Tuple[torch.Tensor, Optional[List[Dict[str, Any]]]]:
+        """Run GPU-side batched Mosaic4/Affine/Flip/Erasing/Photometric when `gpu_augment=True`."""
+        if is_train and self.gpu_augmentor is not None:
+            return self.gpu_augmentor(inputs, targets, is_train=True)
+        return self._prepare_inputs(inputs, is_train=is_train), targets
 
     def _scale_det_loss(self, loss_vec: torch.Tensor, batch_size: int) -> torch.Tensor:
         """Normalize v8DetectionLoss (which multiplies by batch_size) to nominal batch size `nbs` (64).
@@ -200,7 +230,7 @@ class VisDroneBenchYOLO11n(BaseModel):
         """Compute YOLOv11n detection loss (box + cls + dfl)."""
         self.yolo_model.train()
         self._sync_criterion_device(inputs.device)
-        inputs = self._prepare_inputs(inputs, is_train=True)
+        inputs, targets = self._prepare_batch(inputs, targets, is_train=True)
         preds = self.yolo_model(inputs)
         batch = self._format_targets(targets, device=inputs.device)
 

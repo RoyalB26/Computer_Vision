@@ -42,18 +42,22 @@ class DetectionBenchWarmupCloseMosaicHook(BaseHook):
         self._mosaic_closed = False
 
     def before_epoch(self, trainer: "BaseTrainer") -> None:
-        # 1. Close Mosaic in final `close_mosaic_epochs`
+        # 1. Close Mosaic (both CPU dataset and GPU augmentor) in final `close_mosaic_epochs`
         if self.close_mosaic_epochs > 0 and not self._mosaic_closed:
             remaining = trainer.max_epochs - trainer.epoch
             if remaining <= self.close_mosaic_epochs:
                 ds = getattr(trainer.train_loader, "dataset", None)
                 if ds is not None and hasattr(ds, "mosaic_prob"):
                     ds.mosaic_prob = 0.0
-                    self._mosaic_closed = True
-                    if trainer.logger:
-                        trainer.logger.info(
-                            f"[CloseMosaic] Disabled Mosaic at epoch {trainer.epoch + 1}/{trainer.max_epochs}."
-                        )
+                raw_model = trainer.unwrap_model()
+                gpu_aug = getattr(raw_model, "gpu_augmentor", None)
+                if gpu_aug is not None and hasattr(gpu_aug, "mosaic_prob"):
+                    gpu_aug.mosaic_prob = 0.0
+                self._mosaic_closed = True
+                if trainer.logger:
+                    trainer.logger.info(
+                        f"[CloseMosaic] Disabled Mosaic at epoch {trainer.epoch + 1}/{trainer.max_epochs}."
+                    )
 
     def before_train_iter(self, trainer: "BaseTrainer", batch_idx: int, data_batch: Any) -> None:
         if self.warmup_epochs <= 0 or trainer.epoch >= self.warmup_epochs:

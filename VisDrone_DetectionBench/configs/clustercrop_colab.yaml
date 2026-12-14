@@ -29,6 +29,12 @@ model:
   cluster_crop_size: 512
   cluster_infer_size: 640
   density_loss_weight: 0.5
+  gpu_augment: true
+  gpu_mosaic_prob: 1.0
+  gpu_scale: 0.3
+  gpu_translate: 0.1
+  gpu_hflip_prob: 0.5
+  gpu_erasing: 0.4
 data:
   train:
     dataset:
@@ -37,20 +43,21 @@ data:
       img_size:
       - 640
       - 640
-      augment: true
+      augment: false
       hflip_prob: 0.5
-      mosaic_prob: 1.0
-      scale: 0.3
-      translate: 0.1
-      erasing: 0.4
+      mosaic_prob: 0.0
+      scale: 0.0
+      translate: 0.0
+      erasing: 0.0
       ram_mode: jpeg
       ram_limit_gb: 1.5
       return_uint8: true
       test_mode: false
+      return_hwc: true
     batch_size: 16
     shuffle: true
-    num_workers: 2
-    prefetch_factor: 2
+    num_workers: 4
+    prefetch_factor: 4
     persistent_workers: true
     pin_memory: true
   val:
@@ -65,6 +72,7 @@ data:
       ram_limit_gb: 1.5
       return_uint8: true
       test_mode: true
+      return_hwc: true
     batch_size: 4
     shuffle: false
     num_workers: 2
@@ -79,6 +87,7 @@ data:
       ram_mode: null
       return_uint8: true
       test_mode: true
+      return_hwc: true
     batch_size: 4
     shuffle: false
     num_workers: 2
