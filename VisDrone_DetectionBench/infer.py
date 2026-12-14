@@ -190,7 +190,9 @@ def load_inference_model(args, device: torch.device):
     elif args.source == "basemodel":
         if not args.checkpoint:
             raise ValueError("--checkpoint is required when --source basemodel")
-        model = build_model(cfg.model)
+        model_cfg = dict(cfg.model)
+        model_cfg["pretrained"] = None  # Weights will be loaded from --checkpoint
+        model = build_model(model_cfg)
         load_checkpoint(args.checkpoint, model=model, device=device)
         model.conf_threshold = args.conf
         model.nms_threshold = args.iou

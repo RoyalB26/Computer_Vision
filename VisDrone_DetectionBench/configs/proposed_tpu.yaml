@@ -1,0 +1,106 @@
+# ==============================================================================
+# [TPU] BenchSlotDeformHRYOLO11n (Proposed) — Static-Shape XLA/TPU Training Config
+# Standardized VisDrone_DetectionBench recipe (SGD lr=0.01, bfloat16, 100 epochs)
+# Note: 8 cores x batch_size 8 = global effective batch size 64 (matching HF nbs=64)
+# ==============================================================================
+work_dir: ./work_dirs/visdrone_bench_proposed_tpu
+device: xla
+seed: 0
+deterministic: false
+init_weights: false
+tpu_max_gt: 300
+
+custom_imports:
+  - VisDrone_DetectionBench.model
+  - VisDrone_DetectionBench.architectures
+  - VisDrone_DetectionBench.dataset
+
+model:
+  type: BenchSlotDeformHRYOLO11n
+  num_classes: 10
+  pretrained: /kaggle/input/models/royalb26/yolov11/pytorch/default/1/yolo11n.pt
+  hf_filename: best.pt
+  model_cfg: yolo11n.yaml
+  box_weight: 7.5
+  cls_weight: 0.5
+  dfl_weight: 1.5
+  conf_threshold: 0.25
+  nms_threshold: 0.7
+  max_det: 500
+  # Dual-Resolution Backbone
+  backbone_size: 960
+  # Block 1: Semantic Slot Guidance
+  slot_dim: 64
+  num_prototypes: [2, 2, 2, 1, 2, 3, 3, 3, 2, 2]
+  num_iters: 1
+  use_cosine_attn: true
+  slot_dropout: 0.1
+  slot_loss_weight: 0.3
+  # Block 2 & 3: Deformable HR Micro-Patch Sampler & Controlled Fusion
+  num_patches: 192
+  patch_size: 32
+  base_patch_radius: 0.035
+  max_offset_cells: 1.5
+  class_focus_weights: [2.0, 2.0, 3.0, 0.3, 1.2, 1.5, 3.0, 3.0, 0.8, 2.0]
+  use_uncertainty_routing: true
+  uncertainty_floor: 0.2
+  spread_local_3x3: true
+  patch_dropout: 0.1
+  branch_drop_prob: 0.2
+  layer_scale_init: 0.1
+  use_patch_cls_loss: true
+  patch_loss_weight: 0.2
+  patch_cls_loss_weight: 0.3
+
+data:
+  train:
+    dataset:
+      type: VisDroneBenchLMDBDataset
+      data_root: /kaggle/working/train_data.lmdb
+      img_size: [1280, 1280]
+      augment: true
+      hflip_prob: 0.5
+      ram_mode: jpeg
+      ram_limit_gb: 1.5
+      return_uint8: true
+      test_mode: false
+    batch_size: 8
+    shuffle: true
+    num_workers: 4
+    prefetch_factor: 2
+    persistent_workers: true
+    pin_memory: false
+
+  val:
+    dataset:
+      type: VisDroneBenchLMDBDataset
+      data_root: /kaggle/working/val_data.lmdb
+      img_size: [1280, 1280]
+      augment: false
+      ram_mode: jpeg
+      ram_limit_gb: 1.5
+      return_uint8: true
+      test_mode: true
+    batch_size: 4
+    shuffle: false
+    num_workers: 2
+
+optimizer:
+  type: SGD
+  lr: 0.01
+  momentum: 0.937
+  weight_decay: 0.0005
+  nesterov: true
+
+lr_scheduler:
+  type: CosineAnnealingLR
+  T_max: 100
+  eta_min: 0.0001
+
+train_cfg:
+  max_epochs: 100
+  warmup_epochs: 3
+  grad_clip: 10.0
+  use_amp: true
+  save_interval: 5
+  log_interval: 20
