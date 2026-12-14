@@ -17,11 +17,6 @@ from .slot_guidance import (
     SlotGuidanceLoss,
     SlotGuidanceModule,
 )
-from .deformable_sampler import (
-    DeformableHighResPatchInjector,
-    DeformableHRPatchSampler,
-    MicroPatchEncoder,
-)
 from .architectures import (
     BenchBaselineYOLO11n,
     BenchSlotDeformHRYOLO11n,
@@ -38,10 +33,11 @@ __all__ = [
     "DetectionBenchWarmupCloseMosaicHook",
     "ModelEMAHook",
     "PositionEmbeddingSine",
+    "LightweightSlotAttention",
+    "PostNeckSlotFiLMRefiner",
+    "SlotAuxiliaryLoss",
     "SlotGuidanceModule",
     "SlotGuidanceLoss",
-    "MicroPatchEncoder",
-    "DeformableHRPatchSampler",
     "BenchBaselineYOLO11n",
     "BenchSlotDeformHRYOLO11n",
     "BenchQueryDetYOLO11n",
