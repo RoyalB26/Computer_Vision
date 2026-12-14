@@ -1,6 +1,6 @@
 """VisDrone DetectionBench Package.
 
-Standardized YOLOv11n and High-Res Aerial Detection architectures (ported from VisDrone_slot_deform_hr)
+Standardized YOLOv11n and High-Res Aerial Detection architectures
 on VisDrone LMDB datasets, aligned with dronefreak/visdrone-yolo11n and dronefreak/DetectionBench,
 built on top of BaseModel.
 """
@@ -13,10 +13,9 @@ from .slot_guidance import PositionEmbeddingSine, SlotGuidanceLoss, SlotGuidance
 from .deformable_sampler import DeformableHRPatchSampler, MicroPatchEncoder
 from .architectures import (
     BenchBaselineYOLO11n,
-    BenchSAHIYOLO11n,
     BenchSlotDeformHRYOLO11n,
     BenchQueryDetYOLO11n,
-    BenchP2DenseYOLO11n,
+    BenchGFNetYOLO11n,
     BenchClusterCropYOLO11n,
 )
 
@@ -33,9 +32,8 @@ __all__ = [
     "MicroPatchEncoder",
     "DeformableHRPatchSampler",
     "BenchBaselineYOLO11n",
-    "BenchSAHIYOLO11n",
     "BenchSlotDeformHRYOLO11n",
     "BenchQueryDetYOLO11n",
-    "BenchP2DenseYOLO11n",
+    "BenchGFNetYOLO11n",
     "BenchClusterCropYOLO11n",
 ]

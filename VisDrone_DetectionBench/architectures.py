@@ -1,13 +1,13 @@
-"""All 6 High-Res Aerial Detection Architectures ported from VisDrone_slot_deform_hr
-onto VisDrone_DetectionBench (Ultralytics DetectionModel + v8DetectionLoss + fast GPU NMS).
+"""High-Res Aerial Detection Architectures for VisDrone_DetectionBench
+(Ultralytics DetectionModel + v8DetectionLoss + fast GPU NMS).
 
 Registered models (all inherit VisDroneBenchYOLO11n -> BaseModel):
   1. BenchBaselineYOLO11n      — Clean YOLOv11n with optional on-GPU resize (`backbone_size`).
-  2. BenchSAHIYOLO11n          — YOLOv11n with built-in SAHI sliced inference + full pass + NMS.
-  3. BenchSlotDeformHRYOLO11n  — Proposed Slot-Guided Deformable HR Micro-Patch Sampling.
-  4. BenchQueryDetYOLO11n      — Cascade Sparse Query-Guided P2 (QueryDet / CEASC paradigm).
-  5. BenchP2DenseYOLO11n       — Dense Stride-4 P2 + P3 + P4 + P5 Head (TPH-YOLOv5 / Drone-YOLO).
-  6. BenchClusterCropYOLO11n   — Density-Guided 2-Stage Cluster Cropping (DMNet / ClusDet).
+  2. BenchSlotDeformHRYOLO11n  — Proposed Slot-Guided Deformable HR Micro-Patch Sampling.
+  3. BenchQueryDetYOLO11n      — Cascade Sparse Query-Guided P2 (QueryDet / CEASC paradigm).
+  4. BenchClusterCropYOLO11n   — Density-Guided 2-Stage Cluster Cropping (DMNet / ClusDet).
+  5. BenchGFNetYOLO11n         — Glance and Focus Network (GFNet, NeurIPS 2020) with recurrent
+                                 sequential focus policy for reducing spatial redundancy.
 
 Every model supports `pretrained="yolo11n.pt"` or `pretrained="hf:dronefreak/visdrone-yolo11n"`,
 uses Ultralytics v8DetectionLoss, and outputs normalized [cx, cy, w, h] detections in predict().
@@ -258,154 +258,7 @@ class BenchBaselineYOLO11n(VisDroneBenchYOLO11n):
 
 
 # ==============================================================================
-# 2. BenchSAHIYOLO11n (YOLOv11n + Built-in SAHI Sliced High-Res Inference)
-# ==============================================================================
-@MODELS.register_module(name="BenchSAHIYOLO11n", force=True)
-class BenchSAHIYOLO11n(VisDroneBenchYOLO11n):
-    """YOLOv11n with built-in SAHI (Slicing Aided Hyper Inference) for High-Res comparison."""
-
-    def __init__(
-        self,
-        slice_height: int = 640,
-        slice_width: int = 640,
-        overlap_height_ratio: float = 0.2,
-        overlap_width_ratio: float = 0.2,
-        perform_standard_pred: bool = True,
-        postprocess_iou_threshold: float = 0.7,
-        **kwargs: Any,
-    ):
-        super().__init__(**kwargs)
-        self.slice_height = int(slice_height)
-        self.slice_width = int(slice_width)
-        self.overlap_height_ratio = float(overlap_height_ratio)
-        self.overlap_width_ratio = float(overlap_width_ratio)
-        self.perform_standard_pred = bool(perform_standard_pred)
-        self.postprocess_iou_threshold = float(postprocess_iou_threshold)
-
-    def _compute_slices(self, img_h: int, img_w: int) -> List[Tuple[int, int, int, int]]:
-        sh = min(self.slice_height, img_h)
-        sw = min(self.slice_width, img_w)
-        step_y = max(1, int(sh * (1.0 - self.overlap_height_ratio)))
-        step_x = max(1, int(sw * (1.0 - self.overlap_width_ratio)))
-
-        ys = list(range(0, max(1, img_h - sh + 1), step_y))
-        if not ys or ys[-1] + sh < img_h:
-            ys.append(max(0, img_h - sh))
-        xs = list(range(0, max(1, img_w - sw + 1), step_x))
-        if not xs or xs[-1] + sw < img_w:
-            xs.append(max(0, img_w - sw))
-
-        return [(x, y, min(x + sw, img_w), min(y + sh, img_h)) for y in ys for x in xs]
-
-    @torch.no_grad()
-    def predict(
-        self,
-        inputs: torch.Tensor,
-        conf_threshold: Optional[float] = None,
-        nms_threshold: Optional[float] = None,
-        max_det: Optional[int] = None,
-        multi_label: bool = False,
-        **kwargs: Any,
-    ) -> List[Dict[str, torch.Tensor]]:
-        c_th = self.conf_threshold if conf_threshold is None else float(conf_threshold)
-        n_th = self.postprocess_iou_threshold if nms_threshold is None else float(nms_threshold)
-        m_det = self.max_det if max_det is None else int(max_det)
-
-        inputs = self._prepare_inputs(inputs, is_train=False)
-        bs, _, in_h, in_w = inputs.shape
-        slices = self._compute_slices(in_h, in_w)
-        results: List[Dict[str, torch.Tensor]] = []
-
-        for b in range(bs):
-            img_b = inputs[b : b + 1]
-            all_xyxy: List[torch.Tensor] = []
-            all_scores: List[torch.Tensor] = []
-            all_labels: List[torch.Tensor] = []
-
-            # 1. Batched tile inference
-            tiles = []
-            for x1, y1, x2, y2 in slices:
-                crop = img_b[:, :, y1:y2, x1:x2]
-                if crop.shape[2] != self.slice_height or crop.shape[3] != self.slice_width:
-                    crop = F.interpolate(crop, size=(self.slice_height, self.slice_width), mode="bilinear", align_corners=False)
-                tiles.append(crop)
-
-            tile_dets = super().predict(
-                torch.cat(tiles, dim=0),
-                conf_threshold=c_th,
-                nms_threshold=n_th,
-                max_det=m_det,
-                multi_label=multi_label,
-            )
-            for (x1, y1, x2, y2), td in zip(slices, tile_dets):
-                if len(td["boxes"]) == 0:
-                    continue
-                b_norm = td["boxes"]
-                tw, th = float(x2 - x1), float(y2 - y1)
-                cx = b_norm[:, 0] * tw + float(x1)
-                cy = b_norm[:, 1] * th + float(y1)
-                bw = b_norm[:, 2] * tw
-                bh = b_norm[:, 3] * th
-                xyxy = torch.stack([cx - bw * 0.5, cy - bh * 0.5, cx + bw * 0.5, cy + bh * 0.5], dim=-1)
-                all_xyxy.append(xyxy)
-                all_scores.append(td["scores"])
-                all_labels.append(td["labels"])
-
-            # 2. Optional full-image pass
-            if self.perform_standard_pred:
-                full_lr = F.interpolate(img_b, size=(self.slice_height, self.slice_width), mode="bilinear", align_corners=False)
-                fd = super().predict(
-                    full_lr,
-                    conf_threshold=c_th,
-                    nms_threshold=n_th,
-                    max_det=m_det,
-                    multi_label=multi_label,
-                )[0]
-                if len(fd["boxes"]) > 0:
-                    b_norm = fd["boxes"]
-                    cx = b_norm[:, 0] * float(in_w)
-                    cy = b_norm[:, 1] * float(in_h)
-                    bw = b_norm[:, 2] * float(in_w)
-                    bh = b_norm[:, 3] * float(in_h)
-                    xyxy = torch.stack([cx - bw * 0.5, cy - bh * 0.5, cx + bw * 0.5, cy + bh * 0.5], dim=-1)
-                    all_xyxy.append(xyxy)
-                    all_scores.append(fd["scores"])
-                    all_labels.append(fd["labels"])
-
-            if not all_xyxy:
-                results.append(
-                    {
-                        "boxes": torch.zeros((0, 4), dtype=torch.float32, device=inputs.device),
-                        "scores": torch.zeros((0,), dtype=torch.float32, device=inputs.device),
-                        "labels": torch.zeros((0,), dtype=torch.long, device=inputs.device),
-                    }
-                )
-                continue
-
-            cat_xyxy = torch.cat(all_xyxy, dim=0)
-            cat_scores = torch.cat(all_scores, dim=0)
-            cat_labels = torch.cat(all_labels, dim=0)
-            cat_xyxy[:, [0, 2]] = cat_xyxy[:, [0, 2]].clamp(0.0, float(in_w))
-            cat_xyxy[:, [1, 3]] = cat_xyxy[:, [1, 3]].clamp(0.0, float(in_h))
-
-            keep = torchvision.ops.batched_nms(cat_xyxy, cat_scores, cat_labels, n_th)[:m_det]
-            kept = cat_xyxy[keep]
-            boxes_cxcywh = torch.stack(
-                [
-                    ((kept[:, 0] + kept[:, 2]) * 0.5) / float(in_w),
-                    ((kept[:, 1] + kept[:, 3]) * 0.5) / float(in_h),
-                    (kept[:, 2] - kept[:, 0]) / float(in_w),
-                    (kept[:, 3] - kept[:, 1]) / float(in_h),
-                ],
-                dim=-1,
-            ).clamp(0.0, 1.0)
-            results.append({"boxes": boxes_cxcywh, "scores": cat_scores[keep], "labels": cat_labels[keep]})
-
-        return results
-
-
-# ==============================================================================
-# 3. BenchSlotDeformHRYOLO11n (Proposed: Slot-Guided Deformable HR Micro-Patch)
+# 2. BenchSlotDeformHRYOLO11n (Proposed: Slot-Guided Deformable HR Micro-Patch)
 # ==============================================================================
 @MODELS.register_module(name="BenchSlotDeformHRYOLO11n", force=True)
 class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
@@ -847,82 +700,161 @@ class BenchQueryDetYOLO11n(VisDroneBenchYOLO11n):
 
 
 # ==============================================================================
-# 5. BenchP2DenseYOLO11n (Dense Stride-4 P2 + P3 + P4 + P5 Head — TPH-YOLOv5)
+# 4. BenchGFNetYOLO11n (GFNet: Glance and Focus Network — NeurIPS 2020)
 # ==============================================================================
-@MODELS.register_module(name="BenchP2DenseYOLO11n", force=True)
-class BenchP2DenseYOLO11n(VisDroneBenchYOLO11n):
-    """Dense Stride-4 P2 + P3 + P4 + P5 YOLOv11n on Ultralytics DetectionModel."""
+@MODELS.register_module(name="BenchGFNetYOLO11n", force=True)
+class BenchGFNetYOLO11n(VisDroneBenchYOLO11n):
+    """GFNet (Glance and Focus, Wang et al. NeurIPS 2020) adapted for High-Res Aerial Detection.
 
-    def __init__(self, num_classes: int = 10, backbone_size: int = 960, **kwargs: Any):
-        super().__init__(num_classes=num_classes, **kwargs)
-        self.backbone_size = int(backbone_size)
-        reg_max = self.yolo_model.model[-1].reg_max
+    Architecture:
+      - Glance Stage: Runs shared YOLOv11n on low-res global image (`glance_size`, default 640)
+        to obtain global detections + multi-scale Glance context (`P3`, `P5`).
+      - Focus Stage (Recurrent Spatial Policy): A GRUCell policy takes Glance context and
+        sequentially proposes `focus_steps` (default 4) non-redundant HR focus patch locations
+        `(cx_t, cy_t)`. At each step, the policy samples local Glance features at `(cx_t, cy_t)`
+        and updates its recurrent hidden state so the next step attends to a new uncovered region.
+      - Inference: Runs Glance pass + batched HR Focus crops (`patch_size` cropped from HR 1280,
+        resized to `focus_infer_size`), maps boxes back to HR coordinates, and merges via GPU NMS.
+    """
 
-        self.p2_fuse = nn.Sequential(
-            nn.Conv2d(128, 64, kernel_size=1, bias=False),
-            nn.BatchNorm2d(64),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(64, 64, kernel_size=3, padding=1, groups=64, bias=False),
-            nn.Conv2d(64, 64, kernel_size=1, bias=False),
-            nn.BatchNorm2d(64),
+    def __init__(
+        self,
+        glance_size: int = 640,
+        focus_steps: int = 4,
+        patch_size: int = 512,
+        focus_infer_size: int = 640,
+        policy_dim: int = 128,
+        focus_cov_weight: float = 0.5,
+        focus_div_weight: float = 0.3,
+        **kwargs: Any,
+    ):
+        super().__init__(**kwargs)
+        self.glance_size = int(glance_size)
+        self.focus_steps = max(1, int(focus_steps))
+        self.patch_size = int(patch_size)
+        self.focus_infer_size = int(focus_infer_size)
+        self.policy_dim = int(policy_dim)
+        self.focus_cov_weight = float(focus_cov_weight)
+        self.focus_div_weight = float(focus_div_weight)
+
+        # Global Glance context -> initial GRU hidden state h_0
+        self.glance_ctx_proj = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(256, policy_dim),
+            nn.LayerNorm(policy_dim),
             nn.SiLU(inplace=True),
         )
-        self.p2_cv2 = nn.Sequential(
-            nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False),
-            nn.BatchNorm2d(64),
+        # Local Glance P3 glimpse encoder at predicted (cx_t, cy_t) -> GRU input
+        self.glimpse_proj = nn.Sequential(
+            nn.Linear(64 + 2, policy_dim),
+            nn.LayerNorm(policy_dim),
             nn.SiLU(inplace=True),
-            nn.Conv2d(64, 4 * reg_max, kernel_size=1),
         )
-        self.p2_cv3 = nn.Sequential(
-            nn.Conv2d(64, 64, kernel_size=3, padding=1, groups=64, bias=False),
-            nn.Conv2d(64, 64, kernel_size=1, bias=False),
-            nn.BatchNorm2d(64),
+        # Recurrent Focus Policy (GFNet sequential non-redundant attention)
+        self.focus_gru = nn.GRUCell(policy_dim, policy_dim)
+        self.coord_head = nn.Sequential(
+            nn.Linear(policy_dim, policy_dim // 2),
             nn.SiLU(inplace=True),
-            nn.Conv2d(64, num_classes, kernel_size=1),
+            nn.Linear(policy_dim // 2, 2),
         )
-        nn.init.constant_(self.p2_cv2[-1].bias, 1.0)
-        nn.init.constant_(self.p2_cv3[-1].bias, -6.0)
-        self.register_buffer("strides_p2345", torch.tensor([4.0, 8.0, 16.0, 32.0]), persistent=False)
+        # Initialize bias near image quadrants for clean early exploration
+        nn.init.zeros_(self.coord_head[-1].bias)
 
-    def _maybe_resize(self, inputs: torch.Tensor) -> Tuple[torch.Tensor, Tuple[int, int]]:
+    def _resize_glance(self, inputs: torch.Tensor) -> Tuple[torch.Tensor, Tuple[int, int]]:
         h, w = int(inputs.shape[2]), int(inputs.shape[3])
-        if self.backbone_size > 0 and (h != self.backbone_size or w != self.backbone_size):
-            x = F.interpolate(inputs, size=(self.backbone_size, self.backbone_size), mode="bilinear", align_corners=False)
-            return x, (self.backbone_size, self.backbone_size)
+        if self.glance_size > 0 and (h != self.glance_size or w != self.glance_size):
+            x = F.interpolate(inputs, size=(self.glance_size, self.glance_size), mode="bilinear", align_corners=False)
+            return x, (self.glance_size, self.glance_size)
         return inputs, (h, w)
 
-    def _forward_p2345(self, x_lr: torch.Tensor):
-        feat2, p3, p4, p5 = _run_ultralytics_backbone_neck(self.yolo_model, x_lr)
-        p3_up = F.interpolate(p3, size=feat2.shape[-2:], mode="nearest")
-        p2 = self.p2_fuse(torch.cat([feat2, p3_up], dim=1))
-        feats4 = [p2, p3, p4, p5]
+    def _propose_focus_centers(self, p3: torch.Tensor, p5: torch.Tensor) -> torch.Tensor:
+        """Sequentially predict `T = focus_steps` normalized centers (B, T, 2) in [0, 1]^2."""
+        bs = p3.shape[0]
+        h_state = self.glance_ctx_proj(p5)  # (B, D)
+        centers: List[torch.Tensor] = []
 
-        head = self.yolo_model.model[-1]
-        bs = p2.shape[0]
-        b_list = [self.p2_cv2(p2).view(bs, 4 * head.reg_max, -1)] + [
-            head.cv2[i](feats4[i + 1]).view(bs, 4 * head.reg_max, -1) for i in range(head.nl)
-        ]
-        s_list = [self.p2_cv3(p2).view(bs, self.num_classes, -1)] + [
-            head.cv3[i](feats4[i + 1]).view(bs, self.num_classes, -1) for i in range(head.nl)
-        ]
-        return feats4, torch.cat(b_list, dim=-1), torch.cat(s_list, dim=-1)
+        for _ in range(self.focus_steps):
+            # Predict normalized center (cx, cy) in [0.1, 0.9] to keep patch inside image
+            xy_norm = torch.sigmoid(self.coord_head(h_state)) * 0.8 + 0.1  # (B, 2)
+            centers.append(xy_norm)
+
+            # Sample local Glance P3 feature at predicted (cx, cy) via differentiable grid_sample
+            grid = (xy_norm * 2.0 - 1.0).view(bs, 1, 1, 2)  # (B, 1, 1, 2) in [-1, 1]
+            glimpse_feat = F.grid_sample(
+                p3.float(), grid.float(), mode="bilinear", padding_mode="border", align_corners=False
+            ).view(bs, 64)
+            step_in = self.glimpse_proj(torch.cat([glimpse_feat.to(h_state.dtype), xy_norm.to(h_state.dtype)], dim=-1))
+            h_state = self.focus_gru(step_in, h_state)
+
+        return torch.stack(centers, dim=1)  # (B, T, 2)
+
+    def _compute_focus_policy_loss(
+        self,
+        centers: torch.Tensor,
+        targets: Optional[List[Dict[str, Any]]],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Train sequential focus centers to cover GT objects (weighted to small objects) without overlap."""
+        device = centers.device
+        bs, t_steps, _ = centers.shape
+
+        # 1. Anti-redundancy diversity loss: repel focus patches that are closer than min_dist
+        min_dist = 0.28
+        diff = centers.unsqueeze(2) - centers.unsqueeze(1)  # (B, T, T, 2)
+        dist_mat = torch.sqrt((diff * diff).sum(dim=-1) + 1e-6)  # (B, T, T)
+        eye_mask = 1.0 - torch.eye(t_steps, device=device).unsqueeze(0)
+        loss_div = (F.relu(min_dist - dist_mat) * eye_mask).sum() / max(1.0, float(bs * t_steps * max(1, t_steps - 1)))
+
+        # 2. Coverage loss: each GT box should be close to at least one focus center (Chamfer-style, small-object weighted)
+        cov_losses: List[torch.Tensor] = []
+        if targets:
+            for b in range(bs):
+                boxes = targets[b].get("boxes")
+                if boxes is None or len(boxes) == 0:
+                    continue
+                gb = boxes.to(device=device, dtype=torch.float32)  # (M, 4) normalized cx, cy, w, h
+                gt_xy = gb[:, :2]  # (M, 2)
+                # Upweight small objects (area < 0.002)
+                areas = (gb[:, 2] * gb[:, 3]).clamp(min=1e-6)
+                weights = (1.0 / areas.sqrt()).clamp(1.0, 5.0)
+                weights = weights / weights.sum().clamp(min=1e-6)
+
+                # Distance from each GT to nearest focus center + each focus center to nearest GT
+                d_gt_to_c = torch.cdist(gt_xy.unsqueeze(0), centers[b : b + 1].float()).squeeze(0)  # (M, T)
+                min_gt_d = d_gt_to_c.min(dim=1).values  # (M,)
+                min_c_d = d_gt_to_c.min(dim=0).values.mean()  # scalar
+                cov_losses.append((min_gt_d * weights).sum() + 0.5 * min_c_d)
+
+        loss_cov = torch.stack(cov_losses).mean() if cov_losses else (0.0 * centers.sum())
+        return loss_cov, loss_div
 
     def forward_train(self, inputs: torch.Tensor, targets=None, **kwargs: Any) -> Dict[str, torch.Tensor]:
         self.yolo_model.train()
         self._sync_criterion_device(inputs.device)
-        self.criterion.stride = self.strides_p2345.to(inputs.device)
 
-        x_lr, _ = self._maybe_resize(self._prepare_inputs(inputs, is_train=True))
-        feats4, boxes_raw, scores_raw = self._forward_p2345(x_lr)
+        x_glance, _ = self._resize_glance(self._prepare_inputs(inputs, is_train=True))
+        _, p3, p4, p5 = _run_ultralytics_backbone_neck(self.yolo_model, x_glance)
+        feats = [p3, p4, p5]
+        head = self.yolo_model.model[-1]
+        bs = x_glance.shape[0]
+        boxes_raw = torch.cat([head.cv2[i](feats[i]).view(bs, 4 * head.reg_max, -1) for i in range(head.nl)], dim=-1)
+        scores_raw = torch.cat([head.cv3[i](feats[i]).view(bs, self.num_classes, -1) for i in range(head.nl)], dim=-1)
+
         batch = self._format_targets(targets, device=inputs.device)
-        preds = {"boxes": boxes_raw, "scores": scores_raw, "feats": feats4}
+        loss_vec, loss_items = self.criterion({"boxes": boxes_raw, "scores": scores_raw, "feats": feats}, batch)
+        total_loss = self._scale_det_loss(loss_vec, bs)
 
-        loss_vec, loss_items = self.criterion(preds, batch)
+        centers = self._propose_focus_centers(p3, p5)
+        loss_cov, loss_div = self._compute_focus_policy_loss(centers, targets)
+        total_loss = total_loss + self.focus_cov_weight * loss_cov + self.focus_div_weight * loss_div
+
         return {
-            "loss": self._scale_det_loss(loss_vec, inputs.shape[0]),
+            "loss": total_loss,
             "loss_box": loss_items["box_loss"].detach(),
             "loss_cls": loss_items["cls_loss"].detach(),
             "loss_dfl": loss_items["dfl_loss"].detach(),
+            "loss_focus_cov": loss_cov.detach(),
+            "loss_focus_div": loss_div.detach(),
         }
 
     @torch.no_grad()
@@ -945,30 +877,102 @@ class BenchP2DenseYOLO11n(VisDroneBenchYOLO11n):
         nms_threshold: Optional[float] = None,
         max_det: Optional[int] = None,
         multi_label: bool = False,
-        max_nms: int = 5000,
         **kwargs: Any,
     ) -> List[Dict[str, torch.Tensor]]:
-        from ultralytics.utils.tal import make_anchors
-
-        self.yolo_model.eval()
-        inputs = self._prepare_inputs(inputs, is_train=False)
         c_th = self.conf_threshold if conf_threshold is None else float(conf_threshold)
         n_th = self.nms_threshold if nms_threshold is None else float(nms_threshold)
         m_det = self.max_det if max_det is None else int(max_det)
 
-        x_lr, (lr_h, lr_w) = self._maybe_resize(inputs)
-        feats4, boxes_raw, scores_raw = self._forward_p2345(x_lr)
-        a_raw, s_raw = make_anchors(feats4, self.strides_p2345.to(inputs.device), 0.5)
-        ap = (a_raw * s_raw).to(inputs.device)
-        st = s_raw.to(inputs.device)
-        head = self.yolo_model.model[-1]
-        return _decode_and_nms(
-            boxes_raw, scores_raw, ap, st, head.dfl, lr_h, lr_w, c_th, n_th, m_det, multi_label, max_nms
+        inputs = self._prepare_inputs(inputs, is_train=False)
+        bs, _, in_h, in_w = inputs.shape
+        x_glance, _ = self._resize_glance(inputs)
+        self.yolo_model.eval()
+
+        # 1. Glance stage: features -> recurrent focus patch centers + global detections
+        _, p3, _, p5 = _run_ultralytics_backbone_neck(self.yolo_model, x_glance)
+        focus_centers = self._propose_focus_centers(p3, p5)  # (B, T, 2) normalized [0, 1]
+        glance_dets = super().predict(
+            x_glance, conf_threshold=c_th, nms_threshold=n_th, max_det=m_det, multi_label=multi_label
         )
+
+        cw = min(self.patch_size, in_w)
+        ch = min(self.patch_size, in_h)
+        results: List[Dict[str, torch.Tensor]] = []
+
+        for b in range(bs):
+            all_xyxy, all_scores, all_labels = [], [], []
+            gd = glance_dets[b]
+            if len(gd["boxes"]) > 0:
+                bn = gd["boxes"]
+                cx, cy, bw, bh = bn[:, 0] * in_w, bn[:, 1] * in_h, bn[:, 2] * in_w, bn[:, 3] * in_h
+                all_xyxy.append(torch.stack([cx - bw * 0.5, cy - bh * 0.5, cx + bw * 0.5, cy + bh * 0.5], dim=-1))
+                all_scores.append(gd["scores"])
+                all_labels.append(gd["labels"])
+
+            # 2. Focus stage: crop T sequential HR focus patches & run batched inference
+            crops = []
+            crop_coords: List[Tuple[int, int, int, int]] = []
+            for t in range(self.focus_steps):
+                fcx = int(round(float(focus_centers[b, t, 0].item()) * in_w))
+                fcy = int(round(float(focus_centers[b, t, 1].item()) * in_h))
+                x1 = max(0, min(in_w - cw, fcx - cw // 2))
+                y1 = max(0, min(in_h - ch, fcy - ch // 2))
+                x2, y2 = x1 + cw, y1 + ch
+                crop_coords.append((x1, y1, x2, y2))
+                crop = F.interpolate(
+                    inputs[b : b + 1, :, y1:y2, x1:x2],
+                    size=(self.focus_infer_size, self.focus_infer_size),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                crops.append(crop)
+
+            focus_dets = super().predict(
+                torch.cat(crops, dim=0), conf_threshold=c_th, nms_threshold=n_th, max_det=m_det, multi_label=multi_label
+            )
+            for (x1, y1, x2, y2), fd in zip(crop_coords, focus_dets):
+                if len(fd["boxes"]) == 0:
+                    continue
+                bn = fd["boxes"]
+                tw, th = float(x2 - x1), float(y2 - y1)
+                cx, cy, bw, bh = bn[:, 0] * tw + x1, bn[:, 1] * th + y1, bn[:, 2] * tw, bn[:, 3] * th
+                all_xyxy.append(torch.stack([cx - bw * 0.5, cy - bh * 0.5, cx + bw * 0.5, cy + bh * 0.5], dim=-1))
+                all_scores.append(fd["scores"])
+                all_labels.append(fd["labels"])
+
+            if not all_xyxy:
+                results.append(
+                    {
+                        "boxes": torch.zeros((0, 4), dtype=torch.float32, device=inputs.device),
+                        "scores": torch.zeros((0,), dtype=torch.float32, device=inputs.device),
+                        "labels": torch.zeros((0,), dtype=torch.long, device=inputs.device),
+                    }
+                )
+                continue
+
+            cat_xyxy = torch.cat(all_xyxy, dim=0)
+            cat_scores = torch.cat(all_scores, dim=0)
+            cat_labels = torch.cat(all_labels, dim=0)
+            cat_xyxy[:, [0, 2]] = cat_xyxy[:, [0, 2]].clamp(0.0, float(in_w))
+            cat_xyxy[:, [1, 3]] = cat_xyxy[:, [1, 3]].clamp(0.0, float(in_h))
+            keep = torchvision.ops.batched_nms(cat_xyxy, cat_scores, cat_labels, n_th)[:m_det]
+            kept = cat_xyxy[keep]
+            boxes_cxcywh = torch.stack(
+                [
+                    ((kept[:, 0] + kept[:, 2]) * 0.5) / float(in_w),
+                    ((kept[:, 1] + kept[:, 3]) * 0.5) / float(in_h),
+                    (kept[:, 2] - kept[:, 0]) / float(in_w),
+                    (kept[:, 3] - kept[:, 1]) / float(in_h),
+                ],
+                dim=-1,
+            ).clamp(0.0, 1.0)
+            results.append({"boxes": boxes_cxcywh, "scores": cat_scores[keep], "labels": cat_labels[keep]})
+
+        return results
 
 
 # ==============================================================================
-# 6. BenchClusterCropYOLO11n (Density-Guided 2-Stage Cluster Crop — DMNet/ClusDet)
+# 5. BenchClusterCropYOLO11n (Density-Guided 2-Stage Cluster Crop — DMNet/ClusDet)
 # ==============================================================================
 @MODELS.register_module(name="BenchClusterCropYOLO11n", force=True)
 class BenchClusterCropYOLO11n(VisDroneBenchYOLO11n):

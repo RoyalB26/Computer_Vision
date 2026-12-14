@@ -1,4 +1,8 @@
-work_dir: ./work_dirs/visdrone_bench_sahi_kaggle
+# ==============================================================================
+# [KAGGLE] BenchGFNetYOLO11n (GFNet: Glance and Focus — NeurIPS 2020)
+# Glance @ 640x640 + Recurrent 4-Step HR Focus Crops (512->640) on 1280x1280
+# ==============================================================================
+work_dir: ./work_dirs/visdrone_bench_gfnet_kaggle
 device: cuda
 seed: 0
 deterministic: true
@@ -11,7 +15,7 @@ custom_imports:
 - VisDrone_DetectionBench.metrics
 - VisDrone_DetectionBench.hooks
 model:
-  type: BenchSAHIYOLO11n
+  type: BenchGFNetYOLO11n
   num_classes: 10
   pretrained: /kaggle/input/models/royalb26/yolov11/pytorch/default/1/yolo11n.pt
   hf_filename: best.pt
@@ -24,12 +28,13 @@ model:
   nms_threshold: 0.7
   max_det: 500
   nbs: 64.0
-  slice_height: 640
-  slice_width: 640
-  overlap_height_ratio: 0.2
-  overlap_width_ratio: 0.2
-  perform_standard_pred: true
-  postprocess_iou_threshold: 0.7
+  glance_size: 640
+  focus_steps: 4
+  patch_size: 512
+  focus_infer_size: 640
+  policy_dim: 128
+  focus_cov_weight: 0.5
+  focus_div_weight: 0.3
 data:
   train:
     dataset:
@@ -58,7 +63,7 @@ data:
     dataset:
       type: VisDroneBenchLMDBDataset
       data_root: /kaggle/working/val_data.lmdb
-      img_size: &id001
+      img_size:
       - 1280
       - 1280
       augment: false
@@ -75,7 +80,9 @@ data:
     dataset:
       type: VisDroneBenchLMDBDataset
       data_root: /kaggle/working/test_data.lmdb
-      img_size: *id001
+      img_size:
+      - 1280
+      - 1280
       augment: false
       ram_mode: null
       return_uint8: true

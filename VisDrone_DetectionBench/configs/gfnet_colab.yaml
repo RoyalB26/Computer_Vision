@@ -1,4 +1,8 @@
-work_dir: ./work_dirs/visdrone_bench_p2dense_colab
+# ==============================================================================
+# [COLAB] BenchGFNetYOLO11n (GFNet: Glance and Focus — NeurIPS 2020)
+# Glance @ 640x640 + Recurrent 4-Step HR Focus Crops (512->640) on 1280x1280
+# ==============================================================================
+work_dir: ./work_dirs/visdrone_bench_gfnet_colab
 device: cuda
 seed: 0
 deterministic: true
@@ -11,7 +15,7 @@ custom_imports:
 - VisDrone_DetectionBench.metrics
 - VisDrone_DetectionBench.hooks
 model:
-  type: BenchP2DenseYOLO11n
+  type: BenchGFNetYOLO11n
   num_classes: 10
   pretrained: /content/yolo11n.pt
   hf_filename: best.pt
@@ -24,15 +28,21 @@ model:
   nms_threshold: 0.7
   max_det: 500
   nbs: 64.0
-  backbone_size: 960
+  glance_size: 640
+  focus_steps: 4
+  patch_size: 512
+  focus_infer_size: 640
+  policy_dim: 128
+  focus_cov_weight: 0.5
+  focus_div_weight: 0.3
 data:
   train:
     dataset:
       type: VisDroneBenchLMDBDataset
       data_root: /content/train_data.lmdb
       img_size:
-      - 1280
-      - 1280
+      - 640
+      - 640
       augment: true
       hflip_prob: 0.5
       mosaic_prob: 1.0
@@ -53,7 +63,7 @@ data:
     dataset:
       type: VisDroneBenchLMDBDataset
       data_root: /content/val_data.lmdb
-      img_size: &id001
+      img_size:
       - 1280
       - 1280
       augment: false
@@ -61,7 +71,7 @@ data:
       ram_limit_gb: 1.5
       return_uint8: true
       test_mode: true
-    batch_size: 2
+    batch_size: 4
     shuffle: false
     num_workers: 2
     prefetch_factor: 2
@@ -70,12 +80,14 @@ data:
     dataset:
       type: VisDroneBenchLMDBDataset
       data_root: /content/test_data.lmdb
-      img_size: *id001
+      img_size:
+      - 1280
+      - 1280
       augment: false
       ram_mode: null
       return_uint8: true
       test_mode: true
-    batch_size: 2
+    batch_size: 4
     shuffle: false
     num_workers: 2
     prefetch_factor: 2
