@@ -9,8 +9,19 @@ from .dataset import VISDRONE_CLASSES, VisDroneBenchLMDBDataset
 from .model import VisDroneBenchYOLO11n
 from .metrics import FastDetectionMAP
 from .hooks import DetectionBenchWarmupCloseMosaicHook, ModelEMAHook
-from .slot_guidance import PositionEmbeddingSine, SlotGuidanceLoss, SlotGuidanceModule
-from .deformable_sampler import DeformableHRPatchSampler, MicroPatchEncoder
+from .slot_guidance import (
+    LightweightSlotAttention,
+    PositionEmbeddingSine,
+    PostNeckSlotFiLMRefiner,
+    SlotAuxiliaryLoss,
+    SlotGuidanceLoss,
+    SlotGuidanceModule,
+)
+from .deformable_sampler import (
+    DeformableHighResPatchInjector,
+    DeformableHRPatchSampler,
+    MicroPatchEncoder,
+)
 from .architectures import (
     BenchBaselineYOLO11n,
     BenchSlotDeformHRYOLO11n,

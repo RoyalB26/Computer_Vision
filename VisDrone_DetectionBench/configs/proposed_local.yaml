@@ -25,56 +25,63 @@ model:
   max_det: 500
   nbs: 64.0
   backbone_size: 960
-  slot_dim: 64
-  num_prototypes:
-  - 2
-  - 2
-  - 2
-  - 1
-  - 2
-  - 3
-  - 3
-  - 3
-  - 2
-  - 2
-  num_iters: 1
-  use_cosine_attn: true
-  slot_dropout: 0.1
-  slot_loss_weight: 0.3
-  num_patches: 192
+  # Deformable High-Res Micro-Patch Injector (full VisDrone_deformable_slot)
+  use_deformable_patch: true
+  num_patches: 256
   patch_size: 32
   base_patch_radius: 0.035
   max_offset_cells: 1.5
-  class_focus_weights:
-  - 2.0
-  - 2.0
-  - 3.0
-  - 0.3
-  - 1.2
-  - 1.5
-  - 3.0
-  - 3.0
-  - 0.8
-  - 2.0
-  use_uncertainty_routing: true
-  uncertainty_floor: 0.2
+  class_focus_weights: [2.0, 2.0, 3.0, 0.3, 1.2, 1.5, 3.0, 3.0, 0.8, 2.0]
   spread_local_3x3: true
   patch_dropout: 0.1
-  branch_drop_prob: 0.2
-  layer_scale_init: 0.1
-  use_patch_cls_loss: true
   patch_loss_weight: 0.2
+  use_uncertainty_routing: true
+  uncertainty_floor: 0.2
+  use_sparse_subhead: true
+  subhead_grid: 8
+  use_res_fpn: true
+  use_patch_cls_loss: true
   patch_cls_loss_weight: 0.3
+  cls_pos_weights: [1.1, 1.2, 2.0, 0.9, 1.5, 1.7, 2.0, 2.2, 1.4, 1.1]
+  # Post-Neck Slot Attention + FiLM + ASA Presence Gate
+  slot_dim: 64
+  num_prototypes: [2, 2, 2, 1, 2, 3, 3, 3, 2, 2]
+  num_iters: 1
+  use_implicit_diff: true
+  use_cosine_attn: true
+  fusion_mode: film
+  use_bg_slot_write: false
+  use_logit_prior: false
+  assigner_prior_weight: 0.25
+  use_slot_checkpoint: false
+  slot_loss_weight: 0.3
+  bg_attn_weight: 0.3
+  fg_attn_weight: 0.7
+  suppress_weight: 0.05
+  cls_attn_weight: 0.8
+  ortho_weight: 0.1
+  slot_dropout: 0.1
+  use_asa_gate: true
+  asa_gate_floor: 0.05
+  asa_logit_weight: 0.25
+  asa_topk: 16
+  presence_hidden_dim: 32
+  presence_dropout: 0.3
+  presence_loss_weight: 0.25
+  presence_label_smoothing: 0.05
+  sparse_thresh: 0.05
+  use_overlap_soft_target: true
+  use_ellipse_mask: false
+  ellipse_min_side: 3.0
+  use_class_freq_weight: true
+  class_freq_max_weight: 2.0
+  # GPU-side batch augmentation
   gpu_augment: true
   gpu_mosaic_prob: 1.0
   gpu_scale: 0.3
   gpu_translate: 0.1
   gpu_hflip_prob: 0.5
   gpu_erasing: 0.4
-  fusion_mode: film
-  use_bg_slot_write: false
-  use_sparse_subhead: true
-  sub_grid_size: 4
 data:
   train:
     dataset:
