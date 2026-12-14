@@ -1,15 +1,36 @@
 """VisDrone DetectionBench Package.
 
-Standardized YOLOv11n training and inference on VisDrone LMDB datasets,
-aligned with dronefreak/visdrone-yolo11n and dronefreak/DetectionBench,
+Standardized YOLOv11n and High-Res Aerial Detection architectures (ported from VisDrone_slot_deform_hr)
+on VisDrone LMDB datasets, aligned with dronefreak/visdrone-yolo11n and dronefreak/DetectionBench,
 built on top of BaseModel.
 """
 
 from .dataset import VISDRONE_CLASSES, VisDroneBenchLMDBDataset
 from .model import VisDroneBenchYOLO11n
+from .slot_guidance import PositionEmbeddingSine, SlotGuidanceLoss, SlotGuidanceModule
+from .deformable_sampler import DeformableHRPatchSampler, MicroPatchEncoder
+from .architectures import (
+    BenchBaselineYOLO11n,
+    BenchSAHIYOLO11n,
+    BenchSlotDeformHRYOLO11n,
+    BenchQueryDetYOLO11n,
+    BenchP2DenseYOLO11n,
+    BenchClusterCropYOLO11n,
+)
 
 __all__ = [
     "VISDRONE_CLASSES",
     "VisDroneBenchLMDBDataset",
     "VisDroneBenchYOLO11n",
+    "PositionEmbeddingSine",
+    "SlotGuidanceModule",
+    "SlotGuidanceLoss",
+    "MicroPatchEncoder",
+    "DeformableHRPatchSampler",
+    "BenchBaselineYOLO11n",
+    "BenchSAHIYOLO11n",
+    "BenchSlotDeformHRYOLO11n",
+    "BenchQueryDetYOLO11n",
+    "BenchP2DenseYOLO11n",
+    "BenchClusterCropYOLO11n",
 ]
