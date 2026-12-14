@@ -40,10 +40,15 @@ data:
       - 640
       augment: true
       hflip_prob: 0.5
+      ram_mode: null
+      ram_limit_gb: 1.5
+      return_uint8: true
       test_mode: false
     batch_size: 16
     shuffle: true
     num_workers: 4
+    prefetch_factor: 2
+    persistent_workers: true
     pin_memory: true
   val:
     dataset:
@@ -53,10 +58,14 @@ data:
       - 1280
       - 1280
       augment: false
+      ram_mode: null
+      ram_limit_gb: 1.5
+      return_uint8: true
       test_mode: true
     batch_size: 4
     shuffle: false
     num_workers: 2
+    prefetch_factor: 2
     pin_memory: true
   test:
     dataset:
@@ -64,10 +73,13 @@ data:
       data_root: D:/apps/Datasets/VisDrone/test_data.lmdb
       img_size: *id001
       augment: false
+      ram_mode: null
+      return_uint8: true
       test_mode: true
     batch_size: 4
     shuffle: false
     num_workers: 2
+    prefetch_factor: 2
     pin_memory: true
 optimizer:
   type: SGD

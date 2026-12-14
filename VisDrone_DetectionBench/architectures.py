@@ -245,16 +245,16 @@ class BenchBaselineYOLO11n(VisDroneBenchYOLO11n):
         return inputs
 
     def forward_train(self, inputs: torch.Tensor, targets=None, **kwargs: Any) -> Dict[str, torch.Tensor]:
-        return super().forward_train(self._maybe_resize(inputs), targets=targets, **kwargs)
+        return super().forward_train(self._maybe_resize(self._prepare_inputs(inputs, is_train=False)), targets=targets, **kwargs)
 
     @torch.no_grad()
     def forward_val(self, inputs: torch.Tensor, targets=None, **kwargs: Any) -> Dict[str, Any]:
-        return super().forward_val(self._maybe_resize(inputs), targets=targets, **kwargs)
+        return super().forward_val(self._maybe_resize(self._prepare_inputs(inputs, is_train=False)), targets=targets, **kwargs)
 
     @torch.no_grad()
     def predict(self, inputs: torch.Tensor, **kwargs: Any) -> List[Dict[str, torch.Tensor]]:
         # Normalized [cx, cy, w, h] coordinates are invariant to uniform resize
-        return super().predict(self._maybe_resize(inputs), **kwargs)
+        return super().predict(self._maybe_resize(self._prepare_inputs(inputs, is_train=False)), **kwargs)
 
 
 # ==============================================================================
@@ -311,6 +311,7 @@ class BenchSAHIYOLO11n(VisDroneBenchYOLO11n):
         n_th = self.postprocess_iou_threshold if nms_threshold is None else float(nms_threshold)
         m_det = self.max_det if max_det is None else int(max_det)
 
+        inputs = self._prepare_inputs(inputs, is_train=False)
         bs, _, in_h, in_w = inputs.shape
         slices = self._compute_slices(in_h, in_w)
         results: List[Dict[str, torch.Tensor]] = []
@@ -536,6 +537,7 @@ class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
     def forward_train(self, inputs: torch.Tensor, targets=None, **kwargs: Any) -> Dict[str, torch.Tensor]:
         self.yolo_model.train()
         self._sync_criterion_device(inputs.device)
+        inputs = self._prepare_inputs(inputs, is_train=True)
 
         feats, boxes_raw, scores_raw, slot_info, lr_size = self.forward_features_and_head(inputs)
         batch = self._format_targets(targets, device=inputs.device)
@@ -599,6 +601,7 @@ class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
         from ultralytics.utils.tal import make_anchors
 
         self.yolo_model.eval()
+        inputs = self._prepare_inputs(inputs, is_train=False)
         c_th = self.conf_threshold if conf_threshold is None else float(conf_threshold)
         n_th = self.nms_threshold if nms_threshold is None else float(nms_threshold)
         m_det = self.max_det if max_det is None else int(max_det)
@@ -732,7 +735,7 @@ class BenchQueryDetYOLO11n(VisDroneBenchYOLO11n):
         self.yolo_model.train()
         self._sync_criterion_device(inputs.device)
 
-        x_lr, lr_size = self._maybe_resize(inputs)
+        x_lr, lr_size = self._maybe_resize(self._prepare_inputs(inputs, is_train=True))
         feats, boxes_raw, scores_raw, ap_px, st_px, q_logits = self._forward_sparse_p2(x_lr)
 
         bs = x_lr.shape[0]
@@ -829,6 +832,7 @@ class BenchQueryDetYOLO11n(VisDroneBenchYOLO11n):
         **kwargs: Any,
     ) -> List[Dict[str, torch.Tensor]]:
         self.yolo_model.eval()
+        inputs = self._prepare_inputs(inputs, is_train=False)
         c_th = self.conf_threshold if conf_threshold is None else float(conf_threshold)
         n_th = self.nms_threshold if nms_threshold is None else float(nms_threshold)
         m_det = self.max_det if max_det is None else int(max_det)
@@ -907,7 +911,7 @@ class BenchP2DenseYOLO11n(VisDroneBenchYOLO11n):
         self._sync_criterion_device(inputs.device)
         self.criterion.stride = self.strides_p2345.to(inputs.device)
 
-        x_lr, _ = self._maybe_resize(inputs)
+        x_lr, _ = self._maybe_resize(self._prepare_inputs(inputs, is_train=True))
         feats4, boxes_raw, scores_raw = self._forward_p2345(x_lr)
         batch = self._format_targets(targets, device=inputs.device)
         preds = {"boxes": boxes_raw, "scores": scores_raw, "feats": feats4}
@@ -946,6 +950,7 @@ class BenchP2DenseYOLO11n(VisDroneBenchYOLO11n):
         from ultralytics.utils.tal import make_anchors
 
         self.yolo_model.eval()
+        inputs = self._prepare_inputs(inputs, is_train=False)
         c_th = self.conf_threshold if conf_threshold is None else float(conf_threshold)
         n_th = self.nms_threshold if nms_threshold is None else float(nms_threshold)
         m_det = self.max_det if max_det is None else int(max_det)
@@ -1003,7 +1008,7 @@ class BenchClusterCropYOLO11n(VisDroneBenchYOLO11n):
         self.yolo_model.train()
         self._sync_criterion_device(inputs.device)
 
-        x_lr, lr_size = self._maybe_resize(inputs)
+        x_lr, lr_size = self._maybe_resize(self._prepare_inputs(inputs, is_train=True))
         _, p3, p4, p5 = _run_ultralytics_backbone_neck(self.yolo_model, x_lr)
         feats = [p3, p4, p5]
         head = self.yolo_model.model[-1]
@@ -1066,6 +1071,7 @@ class BenchClusterCropYOLO11n(VisDroneBenchYOLO11n):
         n_th = self.nms_threshold if nms_threshold is None else float(nms_threshold)
         m_det = self.max_det if max_det is None else int(max_det)
 
+        inputs = self._prepare_inputs(inputs, is_train=False)
         bs, _, in_h, in_w = inputs.shape
         x_lr, _ = self._maybe_resize(inputs)
         self.yolo_model.eval()

@@ -168,6 +168,16 @@ class VisDroneBenchYOLO11n(BaseModel):
         if hasattr(self.criterion, "proj") and self.criterion.proj.device != device:
             self.criterion.proj = self.criterion.proj.to(device)
 
+    def _prepare_inputs(self, inputs: torch.Tensor, is_train: bool = False) -> torch.Tensor:
+        """Convert uint8 CHW batch to float32 [0, 1] on GPU + fast batched photometric jitter during training."""
+        x = inputs.float().div_(255.0) if inputs.dtype == torch.uint8 else inputs
+        if is_train and x.shape[0] > 0:
+            bs = x.shape[0]
+            gain = torch.empty((bs, 3, 1, 1), device=x.device, dtype=x.dtype).uniform_(0.85, 1.15)
+            bias = torch.empty((bs, 1, 1, 1), device=x.device, dtype=x.dtype).uniform_(-0.06, 0.06)
+            x = (x * gain + bias).clamp_(0.0, 1.0)
+        return x
+
     def forward_train(
         self,
         inputs: torch.Tensor,
@@ -177,6 +187,7 @@ class VisDroneBenchYOLO11n(BaseModel):
         """Compute YOLOv11n detection loss (box + cls + dfl)."""
         self.yolo_model.train()
         self._sync_criterion_device(inputs.device)
+        inputs = self._prepare_inputs(inputs, is_train=True)
         preds = self.yolo_model(inputs)
         batch = self._format_targets(targets, device=inputs.device)
 
@@ -198,6 +209,7 @@ class VisDroneBenchYOLO11n(BaseModel):
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """Compute predictions and (when targets are provided) validation losses."""
+        inputs = self._prepare_inputs(inputs, is_train=False)
         preds = self.predict(inputs, **kwargs)
         output: Dict[str, Any] = {"preds": preds}
 
@@ -233,6 +245,7 @@ class VisDroneBenchYOLO11n(BaseModel):
         import torchvision
 
         self.yolo_model.eval()
+        inputs = self._prepare_inputs(inputs, is_train=False)
         conf_t = self.conf_threshold if conf_threshold is None else float(conf_threshold)
         iou_t = self.nms_threshold if nms_threshold is None else float(nms_threshold)
         max_d = self.max_det if max_det is None else int(max_det)
