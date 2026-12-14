@@ -458,59 +458,61 @@ class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
         aux_scale = self.nbs if self.nbs > 0 else float(bs)
 
         if has_sub:
-            pred_distri = boxes_raw.permute(0, 2, 1).contiguous()
-            pred_scores = scores_raw.permute(0, 2, 1).contiguous()
-            dtype = pred_scores.dtype
-            ap_grid = (ap_px / st_px).to(dtype)
-            pred_bboxes_grid = self.criterion.bbox_decode(ap_grid, pred_distri)
+            with torch.amp.autocast(device_type=device.type, enabled=False):
+                pred_distri = boxes_raw.permute(0, 2, 1).contiguous().float()
+                pred_scores = scores_raw.permute(0, 2, 1).contiguous().float()
+                ap_px_f = ap_px.float()
+                st_px_f = st_px.float().clamp(min=1.0)
+                ap_grid = ap_px_f / st_px_f
+                pred_bboxes_grid = self.criterion.bbox_decode(ap_grid, pred_distri)
 
-            gt_bboxes, gt_labels, mask_gt = _prepare_gt_xyxy(targets, lr_size, device)
-            gt_bboxes_t = gt_bboxes.to(dtype)
-            mask_gt_t = mask_gt.to(dtype)
+                gt_bboxes, gt_labels, mask_gt = _prepare_gt_xyxy(targets, lr_size, device)
+                gt_bboxes_t = gt_bboxes.float()
+                mask_gt_t = mask_gt.float()
 
-            loss_box_acc = torch.zeros((), device=device, dtype=torch.float32)
-            loss_cls_acc = torch.zeros((), device=device, dtype=torch.float32)
-            loss_dfl_acc = torch.zeros((), device=device, dtype=torch.float32)
-            imgsz_t = torch.tensor(lr_size, device=device, dtype=dtype)
+                loss_box_acc = torch.zeros((), device=device, dtype=torch.float32)
+                loss_cls_acc = torch.zeros((), device=device, dtype=torch.float32)
+                loss_dfl_acc = torch.zeros((), device=device, dtype=torch.float32)
+                imgsz_t = torch.tensor(lr_size, device=device, dtype=torch.float32)
 
-            for b in range(bs):
-                _, target_bboxes, target_scores, fg_mask, _ = self.criterion.assigner(
-                    pred_scores[b : b + 1].detach().sigmoid(),
-                    (pred_bboxes_grid[b : b + 1].detach() * st_px[b : b + 1]).type(gt_bboxes_t.dtype),
-                    ap_px[b],
-                    gt_labels[b : b + 1],
-                    gt_bboxes_t[b : b + 1],
-                    mask_gt_t[b : b + 1],
-                )
-                target_scores_sum = max(target_scores.sum(), 1)
-                loss_cls_acc = loss_cls_acc + (
-                    self.criterion.bce(pred_scores[b : b + 1], target_scores.to(dtype)).sum() / target_scores_sum
-                )
-                if fg_mask.sum():
-                    lb, ld = self.criterion.bbox_loss(
-                        pred_distri[b : b + 1],
-                        pred_bboxes_grid[b : b + 1],
-                        ap_grid[b],
-                        target_bboxes / st_px[b : b + 1],
-                        target_scores,
-                        target_scores_sum,
-                        fg_mask,
-                        imgsz_t,
-                        st_px[b],
+                for b in range(bs):
+                    _, target_bboxes, target_scores, fg_mask, _ = self.criterion.assigner(
+                        pred_scores[b : b + 1].detach().sigmoid(),
+                        (pred_bboxes_grid[b : b + 1].detach() * st_px_f[b : b + 1]),
+                        ap_px_f[b],
+                        gt_labels[b : b + 1],
+                        gt_bboxes_t[b : b + 1],
+                        mask_gt_t[b : b + 1],
                     )
-                    loss_box_acc = loss_box_acc + lb
-                    loss_dfl_acc = loss_dfl_acc + ld
+                    target_scores_sum = max(target_scores.sum(), 1)
+                    loss_cls_acc = loss_cls_acc + (
+                        self.criterion.bce(pred_scores[b : b + 1], target_scores.float()).sum() / target_scores_sum
+                    )
+                    if fg_mask.sum():
+                        lb, ld = self.criterion.bbox_loss(
+                            pred_distri[b : b + 1],
+                            pred_bboxes_grid[b : b + 1],
+                            ap_grid[b],
+                            target_bboxes / st_px_f[b : b + 1],
+                            target_scores.float(),
+                            target_scores_sum,
+                            fg_mask,
+                            imgsz_t,
+                            st_px_f[b],
+                        )
+                        loss_box_acc = loss_box_acc + lb
+                        loss_dfl_acc = loss_dfl_acc + ld
 
-            loss_box = (loss_box_acc / max(bs, 1)) * self.box_weight
-            loss_cls = (loss_cls_acc / max(bs, 1)) * self.cls_weight
-            loss_dfl = (loss_dfl_acc / max(bs, 1)) * self.dfl_weight
-            total_loss = (loss_box + loss_cls + loss_dfl) * aux_scale
-            out: Dict[str, torch.Tensor] = {
-                "loss": total_loss,
-                "loss_box": loss_box.detach(),
-                "loss_cls": loss_cls.detach(),
-                "loss_dfl": loss_dfl.detach(),
-            }
+                loss_box = (loss_box_acc / max(bs, 1)) * self.box_weight
+                loss_cls = (loss_cls_acc / max(bs, 1)) * self.cls_weight
+                loss_dfl = (loss_dfl_acc / max(bs, 1)) * self.dfl_weight
+                total_loss = (loss_box + loss_cls + loss_dfl) * aux_scale
+                out: Dict[str, torch.Tensor] = {
+                    "loss": total_loss,
+                    "loss_box": loss_box.detach(),
+                    "loss_cls": loss_cls.detach(),
+                    "loss_dfl": loss_dfl.detach(),
+                }
         else:
             batch = self._format_targets(targets, device=device)
             preds = {"boxes": boxes_raw, "scores": scores_raw, "feats": feats}
@@ -715,63 +717,63 @@ class BenchQueryDetYOLO11n(VisDroneBenchYOLO11n):
 
         bs = x_lr.shape[0]
         device = x_lr.device
-        pred_distri = boxes_raw.permute(0, 2, 1).contiguous()
-        pred_scores = scores_raw.permute(0, 2, 1).contiguous()
-        dtype = pred_scores.dtype
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            pred_distri = boxes_raw.permute(0, 2, 1).contiguous().float()
+            pred_scores = scores_raw.permute(0, 2, 1).contiguous().float()
+            ap_px_f = ap_px.float()
+            st_px_f = st_px.float().clamp(min=1.0)
+            ap_grid = ap_px_f / st_px_f
+            pred_bboxes_grid = self.criterion.bbox_decode(ap_grid, pred_distri)
 
-        # Normalized anchor points in stride units for v8DetectionLoss components
-        ap_grid = (ap_px / st_px).to(dtype)
-        pred_bboxes_grid = self.criterion.bbox_decode(ap_grid, pred_distri)
+            gt_bboxes, gt_labels, mask_gt = _prepare_gt_xyxy(targets, lr_size, device)
+            gt_bboxes = gt_bboxes.float()
+            mask_gt = mask_gt.float()
 
-        gt_bboxes, gt_labels, mask_gt = _prepare_gt_xyxy(targets, lr_size, device)
-        gt_bboxes = gt_bboxes.to(dtype)
-        mask_gt = mask_gt.to(dtype)
+            loss_box_acc = torch.zeros((), device=device, dtype=torch.float32)
+            loss_cls_acc = torch.zeros((), device=device, dtype=torch.float32)
+            loss_dfl_acc = torch.zeros((), device=device, dtype=torch.float32)
+            imgsz_t = torch.tensor(lr_size, device=device, dtype=torch.float32)
 
-        # Per-sample assignment since sparse P2 anchor coordinates vary per image in batch
-        loss_box_acc = torch.zeros((), device=device, dtype=torch.float32)
-        loss_cls_acc = torch.zeros((), device=device, dtype=torch.float32)
-        loss_dfl_acc = torch.zeros((), device=device, dtype=torch.float32)
-
-        for b in range(bs):
-            _, target_bboxes, target_scores, fg_mask, _ = self.criterion.assigner(
-                pred_scores[b : b + 1].detach().sigmoid(),
-                (pred_bboxes_grid[b : b + 1].detach() * st_px[b : b + 1]).type(gt_bboxes.dtype),
-                ap_px[b],
-                gt_labels[b : b + 1],
-                gt_bboxes[b : b + 1],
-                mask_gt[b : b + 1],
-            )
-            target_scores_sum = max(target_scores.sum(), 1)
-            loss_cls_acc = loss_cls_acc + (
-                self.criterion.bce(pred_scores[b : b + 1], target_scores.to(dtype)).sum() / target_scores_sum
-            )
-            if fg_mask.sum():
-                lb, ld = self.criterion.bbox_loss(
-                    pred_distri[b : b + 1],
-                    pred_bboxes_grid[b : b + 1],
-                    ap_grid[b],
-                    target_bboxes / st_px[b : b + 1],
-                    target_scores,
-                    target_scores_sum,
-                    fg_mask,
-                    torch.tensor(lr_size, device=device, dtype=dtype),
-                    st_px[b],
+            for b in range(bs):
+                _, target_bboxes, target_scores, fg_mask, _ = self.criterion.assigner(
+                    pred_scores[b : b + 1].detach().sigmoid(),
+                    (pred_bboxes_grid[b : b + 1].detach() * st_px_f[b : b + 1]),
+                    ap_px_f[b],
+                    gt_labels[b : b + 1],
+                    gt_bboxes[b : b + 1],
+                    mask_gt[b : b + 1],
                 )
-                loss_box_acc = loss_box_acc + lb
-                loss_dfl_acc = loss_dfl_acc + ld
+                target_scores_sum = max(target_scores.sum(), 1)
+                loss_cls_acc = loss_cls_acc + (
+                    self.criterion.bce(pred_scores[b : b + 1], target_scores.float()).sum() / target_scores_sum
+                )
+                if fg_mask.sum():
+                    lb, ld = self.criterion.bbox_loss(
+                        pred_distri[b : b + 1],
+                        pred_bboxes_grid[b : b + 1],
+                        ap_grid[b],
+                        target_bboxes / st_px_f[b : b + 1],
+                        target_scores.float(),
+                        target_scores_sum,
+                        fg_mask,
+                        imgsz_t,
+                        st_px_f[b],
+                    )
+                    loss_box_acc = loss_box_acc + lb
+                    loss_dfl_acc = loss_dfl_acc + ld
 
-        loss_box = (loss_box_acc / max(bs, 1)) * self.box_weight
-        loss_cls = (loss_cls_acc / max(bs, 1)) * self.cls_weight
-        loss_dfl = (loss_dfl_acc / max(bs, 1)) * self.dfl_weight
-        scale_factor = self.nbs if self.nbs > 0 else float(bs)
-        total_loss = (loss_box + loss_cls + loss_dfl) * scale_factor
+            loss_box = (loss_box_acc / max(bs, 1)) * self.box_weight
+            loss_cls = (loss_cls_acc / max(bs, 1)) * self.cls_weight
+            loss_dfl = (loss_dfl_acc / max(bs, 1)) * self.dfl_weight
+            scale_factor = self.nbs if self.nbs > 0 else float(bs)
+            total_loss = (loss_box + loss_cls + loss_dfl) * scale_factor
 
-        out: Dict[str, torch.Tensor] = {
-            "loss": total_loss,
-            "loss_box": loss_box.detach(),
-            "loss_cls": loss_cls.detach(),
-            "loss_dfl": loss_dfl.detach(),
-        }
+            out: Dict[str, torch.Tensor] = {
+                "loss": total_loss,
+                "loss_box": loss_box.detach(),
+                "loss_cls": loss_cls.detach(),
+                "loss_dfl": loss_dfl.detach(),
+            }
 
         if targets is not None and self.query_loss_weight > 0:
             q_tgt = _build_p3_fg_mask(
