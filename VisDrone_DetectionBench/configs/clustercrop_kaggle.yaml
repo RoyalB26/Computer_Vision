@@ -1,4 +1,4 @@
-# ==============================================================================
+﻿# ==============================================================================
 # [KAGGLE] BenchClusterCropYOLO11n (Density-Guided 2-Stage Cluster Crop — DMNet/ClusDet)
 # Standardized VisDrone_DetectionBench recipe (SGD lr=0.01, nbs=64, 100 epochs)
 # ==============================================================================
@@ -100,7 +100,6 @@ train_cfg:
   grad_clip: 10.0
   use_amp: true
   accumulate: 4
-  log_interval: 50
 hooks:
 - type: CheckpointHook
   interval: 5

@@ -1,4 +1,4 @@
-# ==============================================================================
+﻿# ==============================================================================
 # [TPU] BenchSlotDeformHRYOLO11n (Proposed) — Static-Shape XLA/TPU Training Config
 # Standardized VisDrone_DetectionBench recipe (SGD lr=0.01, bfloat16, 100 epochs)
 # Note: 8 cores x batch_size 8 = global effective batch size 64 (matching HF nbs=64)
@@ -103,4 +103,3 @@ train_cfg:
   grad_clip: 10.0
   use_amp: true
   save_interval: 5
-  log_interval: 20

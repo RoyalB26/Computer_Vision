@@ -1,4 +1,4 @@
-# ==============================================================================
+﻿# ==============================================================================
 # [KAGGLE] BenchSlotDeformHRYOLO11n (Proposed: Slot-Guided Deformable HR Micro-Patch)
 # Standardized VisDrone_DetectionBench recipe (SGD lr=0.01, nbs=64, 100 epochs)
 # ==============================================================================
@@ -136,7 +136,6 @@ train_cfg:
   grad_clip: 10.0
   use_amp: true
   accumulate: 8
-  log_interval: 50
 hooks:
 - type: CheckpointHook
   interval: 5
