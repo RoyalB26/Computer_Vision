@@ -7,6 +7,8 @@ built on top of BaseModel.
 
 from .dataset import VISDRONE_CLASSES, VisDroneBenchLMDBDataset
 from .model import VisDroneBenchYOLO11n
+from .metrics import FastDetectionMAP
+from .hooks import DetectionBenchWarmupCloseMosaicHook, ModelEMAHook
 from .slot_guidance import PositionEmbeddingSine, SlotGuidanceLoss, SlotGuidanceModule
 from .deformable_sampler import DeformableHRPatchSampler, MicroPatchEncoder
 from .architectures import (
@@ -22,6 +24,9 @@ __all__ = [
     "VISDRONE_CLASSES",
     "VisDroneBenchLMDBDataset",
     "VisDroneBenchYOLO11n",
+    "FastDetectionMAP",
+    "DetectionBenchWarmupCloseMosaicHook",
+    "ModelEMAHook",
     "PositionEmbeddingSine",
     "SlotGuidanceModule",
     "SlotGuidanceLoss",

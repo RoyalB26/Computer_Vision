@@ -544,7 +544,7 @@ class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
         preds = {"boxes": boxes_raw, "scores": scores_raw, "feats": feats}
 
         loss_vec, loss_items = self.criterion(preds, batch)
-        total_loss = loss_vec.sum()
+        total_loss = self._scale_det_loss(loss_vec, inputs.shape[0])
         out: Dict[str, torch.Tensor] = {
             "loss": total_loss,
             "loss_box": loss_items["box_loss"].detach(),
@@ -571,7 +571,7 @@ class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
 
     @torch.no_grad()
     def forward_val(self, inputs: torch.Tensor, targets=None, **kwargs: Any) -> Dict[str, Any]:
-        preds = self.predict(inputs, **kwargs)
+        preds = self.predict(inputs, conf_threshold=self.val_conf_threshold, multi_label=True, **kwargs)
         output: Dict[str, Any] = {"preds": preds}
         if targets is not None:
             was_training = self.training
@@ -788,7 +788,8 @@ class BenchQueryDetYOLO11n(VisDroneBenchYOLO11n):
         loss_box = (loss_box_acc / max(bs, 1)) * self.box_weight
         loss_cls = (loss_cls_acc / max(bs, 1)) * self.cls_weight
         loss_dfl = (loss_dfl_acc / max(bs, 1)) * self.dfl_weight
-        total_loss = (loss_box + loss_cls + loss_dfl) * float(bs)
+        scale_factor = self.nbs if self.nbs > 0 else float(bs)
+        total_loss = (loss_box + loss_cls + loss_dfl) * scale_factor
 
         out: Dict[str, torch.Tensor] = {
             "loss": total_loss,
@@ -810,7 +811,7 @@ class BenchQueryDetYOLO11n(VisDroneBenchYOLO11n):
 
     @torch.no_grad()
     def forward_val(self, inputs: torch.Tensor, targets=None, **kwargs: Any) -> Dict[str, Any]:
-        preds = self.predict(inputs, **kwargs)
+        preds = self.predict(inputs, conf_threshold=self.val_conf_threshold, multi_label=True, **kwargs)
         output: Dict[str, Any] = {"preds": preds}
         if targets is not None:
             was_training = self.training
@@ -918,7 +919,7 @@ class BenchP2DenseYOLO11n(VisDroneBenchYOLO11n):
 
         loss_vec, loss_items = self.criterion(preds, batch)
         return {
-            "loss": loss_vec.sum(),
+            "loss": self._scale_det_loss(loss_vec, inputs.shape[0]),
             "loss_box": loss_items["box_loss"].detach(),
             "loss_cls": loss_items["cls_loss"].detach(),
             "loss_dfl": loss_items["dfl_loss"].detach(),
@@ -926,7 +927,7 @@ class BenchP2DenseYOLO11n(VisDroneBenchYOLO11n):
 
     @torch.no_grad()
     def forward_val(self, inputs: torch.Tensor, targets=None, **kwargs: Any) -> Dict[str, Any]:
-        preds = self.predict(inputs, **kwargs)
+        preds = self.predict(inputs, conf_threshold=self.val_conf_threshold, multi_label=True, **kwargs)
         output: Dict[str, Any] = {"preds": preds}
         if targets is not None:
             was_training = self.training
@@ -1019,7 +1020,7 @@ class BenchClusterCropYOLO11n(VisDroneBenchYOLO11n):
         batch = self._format_targets(targets, device=inputs.device)
         loss_vec, loss_items = self.criterion({"boxes": boxes_raw, "scores": scores_raw, "feats": feats}, batch)
         out: Dict[str, torch.Tensor] = {
-            "loss": loss_vec.sum(),
+            "loss": self._scale_det_loss(loss_vec, inputs.shape[0]),
             "loss_box": loss_items["box_loss"].detach(),
             "loss_cls": loss_items["cls_loss"].detach(),
             "loss_dfl": loss_items["dfl_loss"].detach(),

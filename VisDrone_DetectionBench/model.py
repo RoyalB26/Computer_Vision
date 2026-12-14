@@ -67,8 +67,10 @@ class VisDroneBenchYOLO11n(BaseModel):
         cls_weight: float = 0.5,
         dfl_weight: float = 1.5,
         conf_threshold: float = 0.25,
-        nms_threshold: float = 0.45,
-        max_det: int = 300,
+        val_conf_threshold: float = 0.001,
+        nms_threshold: float = 0.7,
+        max_det: int = 500,
+        nbs: float = 64.0,
     ):
         super().__init__()
         from ultralytics import YOLO
@@ -81,8 +83,10 @@ class VisDroneBenchYOLO11n(BaseModel):
         self.cls_weight = float(cls_weight)
         self.dfl_weight = float(dfl_weight)
         self.conf_threshold = float(conf_threshold)
+        self.val_conf_threshold = float(val_conf_threshold)
         self.nms_threshold = float(nms_threshold)
         self.max_det = int(max_det)
+        self.nbs = float(nbs)
 
         # Build target nc=num_classes DetectionModel
         self.yolo_model = DetectionModel(model_cfg, nc=self.num_classes, verbose=False)
@@ -178,6 +182,15 @@ class VisDroneBenchYOLO11n(BaseModel):
             x = (x * gain + bias).clamp_(0.0, 1.0)
         return x
 
+    def _scale_det_loss(self, loss_vec: torch.Tensor, batch_size: int) -> torch.Tensor:
+        """Normalize v8DetectionLoss (which multiplies by batch_size) to nominal batch size `nbs` (64).
+
+        Ensures identical gradient scale to Ultralytics SGD(lr=0.01, nbs=64) after BaseTrainer divides by accumulate.
+        """
+        if self.nbs > 0:
+            return (loss_vec.sum() / float(max(1, batch_size))) * self.nbs
+        return loss_vec.sum()
+
     def forward_train(
         self,
         inputs: torch.Tensor,
@@ -192,7 +205,7 @@ class VisDroneBenchYOLO11n(BaseModel):
         batch = self._format_targets(targets, device=inputs.device)
 
         loss_vec, loss_items = self.criterion(preds, batch)
-        total_loss = loss_vec.sum()
+        total_loss = self._scale_det_loss(loss_vec, inputs.shape[0])
 
         return {
             "loss": total_loss,
@@ -208,9 +221,14 @@ class VisDroneBenchYOLO11n(BaseModel):
         targets: Optional[List[Dict[str, Any]]] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        """Compute predictions and (when targets are provided) validation losses."""
+        """Compute predictions (conf=val_conf_threshold, multi_label=True) and validation losses."""
         inputs = self._prepare_inputs(inputs, is_train=False)
-        preds = self.predict(inputs, **kwargs)
+        preds = self.predict(
+            inputs,
+            conf_threshold=self.val_conf_threshold,
+            multi_label=True,
+            **kwargs,
+        )
         output: Dict[str, Any] = {"preds": preds}
 
         if targets is not None:
@@ -223,7 +241,7 @@ class VisDroneBenchYOLO11n(BaseModel):
             if not was_training:
                 self.yolo_model.eval()
 
-            output["loss"] = loss_vec.sum()
+            output["loss"] = self._scale_det_loss(loss_vec, inputs.shape[0])
             output["loss_box"] = loss_items["box_loss"].detach()
             output["loss_cls"] = loss_items["cls_loss"].detach()
             output["loss_dfl"] = loss_items["dfl_loss"].detach()

@@ -71,6 +71,10 @@ class VisDroneBenchLMDBDataset(BaseDataset):
         pipeline: Optional[Union[List[Dict[str, Any]], Callable]] = None,
         augment: bool = False,
         hflip_prob: float = 0.5,
+        mosaic_prob: float = 0.0,
+        scale: float = 0.3,
+        translate: float = 0.1,
+        erasing: float = 0.0,
         ram_mode: Optional[str] = None,
         ram_limit_gb: float = 1.5,
         jpeg_quality: int = 92,
@@ -85,6 +89,12 @@ class VisDroneBenchLMDBDataset(BaseDataset):
 
         self.augment = bool(augment) and (not test_mode)
         self.hflip_prob = float(hflip_prob)
+        init_mp = float(mosaic_prob) if self.augment else 0.0
+        # Shared-memory scalar so CloseMosaicHook propagates immediately to persistent_workers
+        self._mosaic_prob_shared = torch.tensor([init_mp], dtype=torch.float32).share_memory_()
+        self.scale_gain = float(scale) if self.augment else 0.0
+        self.translate_gain = float(translate) if self.augment else 0.0
+        self.erasing_prob = float(erasing) if self.augment else 0.0
         self.ram_mode = str(ram_mode).lower() if ram_mode is not None else None
         self.ram_limit_gb = float(ram_limit_gb)
         self.jpeg_quality = int(jpeg_quality)
@@ -101,6 +111,125 @@ class VisDroneBenchLMDBDataset(BaseDataset):
 
         if self.ram_mode in ("auto", "jpeg", "uint8") and len(self.data_infos) > 0:
             self._build_ram_cache()
+
+    @property
+    def mosaic_prob(self) -> float:
+        return float(self._mosaic_prob_shared[0].item())
+
+    @mosaic_prob.setter
+    def mosaic_prob(self, value: float) -> None:
+        self._mosaic_prob_shared[0] = float(value)
+
+    def _mosaic4(self, idx: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Tuple[int, int], str]:
+        """4-image Ultralytics-style Mosaic in fast uint8 NumPy."""
+        h, w = self.img_size
+        yc = random.randint(int(h * 0.25), int(h * 0.75))
+        xc = random.randint(int(w * 0.25), int(w * 0.75))
+
+        n_ds = len(self.data_infos)
+        indices = [idx] + [random.randint(0, n_ds - 1) for _ in range(3)]
+        canvas = np.full((h, w, 3), 114, dtype=np.uint8)
+        all_boxes: List[np.ndarray] = []
+        all_labels: List[np.ndarray] = []
+        orig_size = (w, h)
+        filename = f"{idx}.jpg"
+
+        for i, s_idx in enumerate(indices):
+            info = self.get_data_info(s_idx)
+            rgb = info["rgb"]
+            ih, iw = rgb.shape[:2]
+            if i == 0:
+                orig_size = info["orig_size"]
+                filename = info["filename"]
+
+            if i == 0:  # top-left
+                x1a, y1a, x2a, y2a = max(xc - iw, 0), max(yc - ih, 0), xc, yc
+                x1b, y1b, x2b, y2b = iw - (x2a - x1a), ih - (y2a - y1a), iw, ih
+            elif i == 1:  # top-right
+                x1a, y1a, x2a, y2a = xc, max(yc - ih, 0), min(xc + iw, w), yc
+                x1b, y1b, x2b, y2b = 0, ih - (y2a - y1a), min(iw, x2a - x1a), ih
+            elif i == 2:  # bottom-left
+                x1a, y1a, x2a, y2a = max(xc - iw, 0), yc, xc, min(w, yc + ih) if False else min(h, yc + ih)
+                x1b, y1b, x2b, y2b = iw - (x2a - x1a), 0, iw, min(ih, y2a - y1a)
+            else:  # bottom-right
+                x1a, y1a, x2a, y2a = xc, yc, min(xc + iw, w), min(h, yc + ih)
+                x1b, y1b, x2b, y2b = 0, 0, min(iw, x2a - x1a), min(ih, y2a - y1a)
+
+            canvas[y1a:y2a, x1a:x2a] = rgb[y1b:y2b, x1b:x2b]
+            padw = x1a - x1b
+            padh = y1a - y1b
+
+            b = info["boxes"]
+            l = info["labels"]
+            if len(b) > 0:
+                # normalized cxcywh -> pixel xyxy on canvas
+                x1 = np.clip((b[:, 0] - b[:, 2] * 0.5) * iw + padw, 0.0, float(w))
+                y1 = np.clip((b[:, 1] - b[:, 3] * 0.5) * ih + padh, 0.0, float(h))
+                x2 = np.clip((b[:, 0] + b[:, 2] * 0.5) * iw + padw, 0.0, float(w))
+                y2 = np.clip((b[:, 1] + b[:, 3] * 0.5) * ih + padh, 0.0, float(h))
+                bw = x2 - x1
+                bh = y2 - y1
+                keep = (bw >= 2.0) & (bh >= 2.0)
+                if np.any(keep):
+                    cx = ((x1[keep] + x2[keep]) * 0.5) / float(w)
+                    cy = ((y1[keep] + y2[keep]) * 0.5) / float(h)
+                    all_boxes.append(np.stack([cx, cy, bw[keep] / float(w), bh[keep] / float(h)], axis=-1).astype(np.float32))
+                    all_labels.append(l[keep].astype(np.int64))
+
+        boxes_out = np.concatenate(all_boxes, axis=0) if all_boxes else np.zeros((0, 4), dtype=np.float32)
+        labels_out = np.concatenate(all_labels, axis=0) if all_labels else np.zeros((0,), dtype=np.int64)
+        return canvas, boxes_out, labels_out, orig_size, filename
+
+    def _random_scale_translate(
+        self, rgb: np.ndarray, boxes: np.ndarray, labels: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Ultralytics-style random scale & translate in uint8 OpenCV."""
+        if cv2 is None or (self.scale_gain <= 0.0 and self.translate_gain <= 0.0):
+            return rgb, boxes, labels
+        h, w = rgb.shape[:2]
+        s = random.uniform(max(0.2, 1.0 - self.scale_gain), 1.0 + self.scale_gain)
+        tx = random.uniform(-self.translate_gain, self.translate_gain) * w
+        ty = random.uniform(-self.translate_gain, self.translate_gain) * h
+        # Scale around image center + translate
+        M = np.array(
+            [[s, 0.0, (1.0 - s) * w * 0.5 + tx], [0.0, s, (1.0 - s) * h * 0.5 + ty]],
+            dtype=np.float32,
+        )
+        cv2.setNumThreads(1)
+        out_rgb = cv2.warpAffine(rgb, M, (w, h), flags=cv2.INTER_LINEAR, borderValue=(114, 114, 114))
+        if len(boxes) == 0:
+            return out_rgb, boxes, labels
+
+        x1 = np.clip((boxes[:, 0] - boxes[:, 2] * 0.5) * w * s + M[0, 2], 0.0, float(w))
+        y1 = np.clip((boxes[:, 1] - boxes[:, 3] * 0.5) * h * s + M[1, 2], 0.0, float(h))
+        x2 = np.clip((boxes[:, 0] + boxes[:, 2] * 0.5) * w * s + M[0, 2], 0.0, float(w))
+        y2 = np.clip((boxes[:, 1] + boxes[:, 3] * 0.5) * h * s + M[1, 2], 0.0, float(h))
+        bw = x2 - x1
+        bh = y2 - y1
+        keep = (bw >= 2.0) & (bh >= 2.0)
+        if not np.any(keep):
+            return out_rgb, np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.int64)
+        new_boxes = np.stack(
+            [((x1[keep] + x2[keep]) * 0.5) / w, ((y1[keep] + y2[keep]) * 0.5) / h, bw[keep] / w, bh[keep] / h],
+            axis=-1,
+        ).astype(np.float32)
+        return out_rgb, new_boxes, labels[keep]
+
+    def _random_erasing(self, rgb: np.ndarray) -> np.ndarray:
+        """Fast uint8 Random Erasing (matching DetectionBench erasing=0.4)."""
+        if self.erasing_prob <= 0.0 or random.random() >= self.erasing_prob:
+            return rgb
+        h, w = rgb.shape[:2]
+        area = h * w
+        target_area = random.uniform(0.02, 0.2) * area
+        aspect = random.uniform(0.3, 3.3)
+        eh = min(h, max(1, int(round((target_area * aspect) ** 0.5))))
+        ew = min(w, max(1, int(round((target_area / aspect) ** 0.5))))
+        y0 = random.randint(0, max(0, h - eh))
+        x0 = random.randint(0, max(0, w - ew))
+        out = rgb.copy()
+        out[y0 : y0 + eh, x0 : x0 + ew] = 114
+        return out
 
     def _init_db(self) -> None:
         if self.env is None or self.txn is None:
@@ -297,11 +426,20 @@ class VisDroneBenchLMDBDataset(BaseDataset):
         }
 
     def prepare_data(self, idx: int) -> Optional[Dict[str, Any]]:
-        """Decode sample, apply optional flip, and format tensors (uint8 or float32)."""
-        info = self.get_data_info(idx)
-        rgb: np.ndarray = info["rgb"]
-        boxes: np.ndarray = info["boxes"]
-        labels: np.ndarray = info["labels"]
+        """Decode sample, apply DetectionBench augmentations (Mosaic4/Scale/Translate/Flip/Erasing), and format tensors."""
+        if self.augment and self.mosaic_prob > 0.0 and len(self.data_infos) >= 4 and random.random() < self.mosaic_prob:
+            rgb, boxes, labels, orig_size, filename = self._mosaic4(idx)
+        else:
+            info = self.get_data_info(idx)
+            rgb = info["rgb"]
+            boxes = info["boxes"]
+            labels = info["labels"]
+            orig_size = info["orig_size"]
+            filename = info["filename"]
+
+        if self.augment:
+            rgb, boxes, labels = self._random_scale_translate(rgb, boxes, labels)
+            rgb = self._random_erasing(rgb)
 
         if self.return_uint8:
             img_tensor = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1)))  # uint8 (3, H, W)
@@ -327,8 +465,8 @@ class VisDroneBenchLMDBDataset(BaseDataset):
             "target": {
                 "boxes": boxes_t,
                 "labels": labels_t,
-                "orig_size": info["orig_size"],
-                "filename": info["filename"],
+                "orig_size": orig_size,
+                "filename": filename,
             },
         }
 

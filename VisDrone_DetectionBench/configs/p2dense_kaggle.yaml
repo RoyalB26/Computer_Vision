@@ -1,4 +1,4 @@
-﻿# ==============================================================================
+# ==============================================================================
 # [KAGGLE] BenchP2DenseYOLO11n (Dense Stride-4 P2 + P3 + P4 + P5 — TPH-YOLOv5)
 # Standardized VisDrone_DetectionBench recipe (SGD lr=0.01, nbs=64, 100 epochs)
 # ==============================================================================
@@ -12,6 +12,8 @@ custom_imports:
 - VisDrone_DetectionBench.model
 - VisDrone_DetectionBench.architectures
 - VisDrone_DetectionBench.dataset
+- VisDrone_DetectionBench.metrics
+- VisDrone_DetectionBench.hooks
 model:
   type: BenchP2DenseYOLO11n
   num_classes: 10
@@ -22,8 +24,10 @@ model:
   cls_weight: 0.5
   dfl_weight: 1.5
   conf_threshold: 0.25
+  val_conf_threshold: 0.001
   nms_threshold: 0.7
   max_det: 500
+  nbs: 64.0
   backbone_size: 960
 data:
   train:
@@ -35,6 +39,10 @@ data:
       - 1280
       augment: true
       hflip_prob: 0.5
+      mosaic_prob: 1.0
+      scale: 0.3
+      translate: 0.1
+      erasing: 0.4
       ram_mode: jpeg
       ram_limit_gb: 1.5
       return_uint8: true
@@ -88,7 +96,7 @@ lr_scheduler:
   eta_min: 0.0001
 metrics:
   mAP:
-    type: MeanAveragePrecision
+    type: FastDetectionMAP
     num_classes: 10
 train_cfg:
   max_epochs: 100
@@ -97,6 +105,13 @@ train_cfg:
   use_amp: true
   accumulate: 16
 hooks:
+- type: DetectionBenchWarmupCloseMosaicHook
+  warmup_epochs: 3
+  start_factor: 0.1
+  close_mosaic_epochs: 10
+- type: ModelEMAHook
+  decay: 0.9999
+  tau: 2000.0
 - type: CheckpointHook
   interval: 5
   save_best: mAP_50

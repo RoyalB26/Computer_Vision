@@ -60,6 +60,10 @@ data:
       img_size: [1280, 1280]
       augment: true
       hflip_prob: 0.5
+      mosaic_prob: 1.0
+      scale: 0.3
+      translate: 0.1
+      erasing: 0.4
       ram_mode: jpeg
       ram_limit_gb: 1.5
       return_uint8: true

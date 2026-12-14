@@ -15,6 +15,8 @@ init_weights: false
 custom_imports:
   - "VisDrone_DetectionBench.model"
   - "VisDrone_DetectionBench.dataset"
+  - "VisDrone_DetectionBench.metrics"
+  - "VisDrone_DetectionBench.hooks"
 
 # 1. Model Configuration
 # pretrained options:
@@ -31,8 +33,10 @@ model:
   cls_weight: 0.5
   dfl_weight: 1.5
   conf_threshold: 0.25
+  val_conf_threshold: 0.001
   nms_threshold: 0.7
   max_det: 500
+  nbs: 64.0
 
 # 2. Dataset Configuration (VisDrone LMDB)
 data:
@@ -43,6 +47,11 @@ data:
       img_size: [1280, 1280]
       augment: true
       hflip_prob: 0.5
+      mosaic_prob: 1.0
+      scale: 0.3
+      translate: 0.1
+      erasing: 0.4
+      return_uint8: true
       test_mode: false
     batch_size: 4
     shuffle: true
@@ -90,7 +99,7 @@ lr_scheduler:
 # 5. Evaluation Metrics
 metrics:
   mAP:
-    type: "MeanAveragePrecision"
+    type: "FastDetectionMAP"
     num_classes: 10
 
 # 6. Training Hyperparameters (DetectionBench: 100 epochs, imgsz 1280)
@@ -103,6 +112,13 @@ train_cfg:
 
 # 7. Hooks
 hooks:
+  - type: "DetectionBenchWarmupCloseMosaicHook"
+    warmup_epochs: 3
+    start_factor: 0.1
+    close_mosaic_epochs: 10
+  - type: "ModelEMAHook"
+    decay: 0.9999
+    tau: 2000.0
   - type: "CheckpointHook"
     interval: 5
     save_best: "mAP_50"
