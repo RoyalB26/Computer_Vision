@@ -1,7 +1,3 @@
-# ==============================================================================
-# [LOCAL] BenchBaselineYOLO11n (Clean YOLOv11n @ 1280 on 1280 HR input)
-# Standardized VisDrone_DetectionBench recipe (SGD lr=0.01, nbs=64, 100 epochs)
-# ==============================================================================
 work_dir: ./work_dirs/visdrone_bench_baseline_local
 device: cuda
 seed: 0
@@ -104,6 +100,7 @@ train_cfg:
   grad_clip: 10.0
   use_amp: true
   accumulate: 16
+  log_interval: 50000
 hooks:
 - type: DetectionBenchWarmupCloseMosaicHook
   warmup_epochs: 3

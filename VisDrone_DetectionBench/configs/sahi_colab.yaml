@@ -1,7 +1,3 @@
-# ==============================================================================
-# [COLAB] BenchSAHIYOLO11n (YOLOv11n trained @ 640 + SAHI sliced inference on 1280)
-# Standardized VisDrone_DetectionBench recipe (SGD lr=0.01, nbs=64, 100 epochs)
-# ==============================================================================
 work_dir: ./work_dirs/visdrone_bench_sahi_colab
 device: cuda
 seed: 0
@@ -52,7 +48,7 @@ data:
       ram_limit_gb: 1.5
       return_uint8: true
       test_mode: false
-    batch_size: 8
+    batch_size: 16
     shuffle: true
     num_workers: 2
     prefetch_factor: 2
@@ -108,7 +104,8 @@ train_cfg:
   val_interval: 5
   grad_clip: 10.0
   use_amp: true
-  accumulate: 8
+  accumulate: 4
+  log_interval: 50000
 hooks:
 - type: DetectionBenchWarmupCloseMosaicHook
   warmup_epochs: 3

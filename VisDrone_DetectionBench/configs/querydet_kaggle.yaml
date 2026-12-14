@@ -1,7 +1,3 @@
-# ==============================================================================
-# [KAGGLE] BenchQueryDetYOLO11n (Cascade Sparse Query-Guided P2 — QueryDet/CEASC)
-# Standardized VisDrone_DetectionBench recipe (SGD lr=0.01, nbs=64, 100 epochs)
-# ==============================================================================
 work_dir: ./work_dirs/visdrone_bench_querydet_kaggle
 device: cuda
 seed: 0
@@ -107,6 +103,7 @@ train_cfg:
   grad_clip: 10.0
   use_amp: true
   accumulate: 8
+  log_interval: 50000
 hooks:
 - type: DetectionBenchWarmupCloseMosaicHook
   warmup_epochs: 3
