@@ -1,5 +1,5 @@
 # ==============================================================================
-# [LOCAL] BenchBaselineYOLO11n (Clean YOLOv11n @ 960 backbone on 1280 HR input)
+# [LOCAL] BenchBaselineYOLO11n (Clean YOLOv11n @ 1280 on 1280 HR input)
 # Standardized VisDrone_DetectionBench recipe (SGD lr=0.01, nbs=64, 100 epochs)
 # ==============================================================================
 work_dir: ./work_dirs/visdrone_bench_baseline_local
@@ -28,7 +28,7 @@ model:
   nms_threshold: 0.7
   max_det: 500
   nbs: 64.0
-  backbone_size: 960
+  backbone_size: 1280
 data:
   train:
     dataset:

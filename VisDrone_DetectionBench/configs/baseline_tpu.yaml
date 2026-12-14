@@ -27,7 +27,7 @@ model:
   conf_threshold: 0.25
   nms_threshold: 0.7
   max_det: 500
-  backbone_size: 960
+  backbone_size: 1280
 
 data:
   train:
