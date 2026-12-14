@@ -225,10 +225,12 @@ class VisDroneBenchYOLO11n(BaseModel):
         conf_threshold: Optional[float] = None,
         nms_threshold: Optional[float] = None,
         max_det: Optional[int] = None,
+        multi_label: bool = False,
+        max_nms: int = 5000,
         **kwargs: Any,
     ) -> List[Dict[str, torch.Tensor]]:
-        """Run inference + NMS and return normalized [cx, cy, w, h] detections per image."""
-        from ultralytics.utils.nms import non_max_suppression
+        """Run inference + fast GPU batched_nms and return normalized [cx, cy, w, h] detections per image."""
+        import torchvision
 
         self.yolo_model.eval()
         conf_t = self.conf_threshold if conf_threshold is None else float(conf_threshold)
@@ -236,18 +238,27 @@ class VisDroneBenchYOLO11n(BaseModel):
         max_d = self.max_det if max_det is None else int(max_det)
 
         raw_out = self.yolo_model(inputs)
-        nms_results = non_max_suppression(
-            raw_out,
-            conf_thres=conf_t,
-            iou_thres=iou_t,
-            max_det=max_d,
-        )
+        preds = raw_out[0] if isinstance(raw_out, (tuple, list)) else raw_out  # (B, 4 + nc, N)
 
         _, _, img_h, img_w = inputs.shape
         outputs: List[Dict[str, torch.Tensor]] = []
 
-        for det in nms_results:
-            if det is None or len(det) == 0:
+        for b_idx in range(preds.shape[0]):
+            pred = preds[b_idx]  # (4 + nc, N)
+            boxes_raw = pred[:4]  # (4, N) in pixel cx, cy, w, h
+            cls_scores = pred[4:]  # (nc, N)
+
+            if multi_label:
+                cls_idx, box_idx = (cls_scores > conf_t).nonzero(as_tuple=True)
+                scores = cls_scores[cls_idx, box_idx]
+            else:
+                scores, cls_idx = cls_scores.max(dim=0)
+                mask = scores > conf_t
+                box_idx = mask.nonzero(as_tuple=False).squeeze(1)
+                scores = scores[mask]
+                cls_idx = cls_idx[mask]
+
+            if len(scores) == 0:
                 outputs.append(
                     {
                         "boxes": torch.zeros((0, 4), dtype=torch.float32, device=inputs.device),
@@ -257,18 +268,42 @@ class VisDroneBenchYOLO11n(BaseModel):
                 )
                 continue
 
-            x1, y1, x2, y2 = det[:, 0], det[:, 1], det[:, 2], det[:, 3]
-            cx = ((x1 + x2) * 0.5) / float(img_w)
-            cy = ((y1 + y2) * 0.5) / float(img_h)
-            bw = (x2 - x1) / float(img_w)
-            bh = (y2 - y1) / float(img_h)
-            boxes_cxcywh = torch.stack([cx, cy, bw, bh], dim=-1).clamp(0.0, 1.0)
+            if len(scores) > max_nms:
+                topk = scores.topk(max_nms).indices
+                scores = scores[topk]
+                cls_idx = cls_idx[topk]
+                box_idx = box_idx[topk]
+
+            sel_boxes = boxes_raw[:, box_idx].T  # (K, 4) cx, cy, w, h
+            half_w = sel_boxes[:, 2] * 0.5
+            half_h = sel_boxes[:, 3] * 0.5
+            xyxy = torch.stack(
+                [
+                    sel_boxes[:, 0] - half_w,
+                    sel_boxes[:, 1] - half_h,
+                    sel_boxes[:, 0] + half_w,
+                    sel_boxes[:, 1] + half_h,
+                ],
+                dim=-1,
+            )
+
+            keep = torchvision.ops.batched_nms(xyxy, scores, cls_idx, iou_t)[:max_d]
+            kept_boxes = sel_boxes[keep]
+            boxes_cxcywh = torch.stack(
+                [
+                    kept_boxes[:, 0] / float(img_w),
+                    kept_boxes[:, 1] / float(img_h),
+                    kept_boxes[:, 2] / float(img_w),
+                    kept_boxes[:, 3] / float(img_h),
+                ],
+                dim=-1,
+            ).clamp(0.0, 1.0)
 
             outputs.append(
                 {
-                    "boxes": boxes_cxcywh,
-                    "scores": det[:, 4].float(),
-                    "labels": det[:, 5].long(),
+                    "boxes": boxes_cxcywh.float(),
+                    "scores": scores[keep].float(),
+                    "labels": cls_idx[keep].long(),
                 }
             )
 
