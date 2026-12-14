@@ -1,0 +1,275 @@
+"""YOLOv11n model wrapper for VisDrone_DetectionBench, inheriting BaseModel.model.BaseModel."""
+import os
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional
+
+import torch
+import torch.nn as nn
+
+from BaseModel.core import MODELS
+from BaseModel.model import BaseModel
+
+
+def _resolve_hf_weights(repo_id: str, filename: str = "best.pt") -> str:
+    """Download weights from Hugging Face Hub and return local cached path."""
+    from huggingface_hub import hf_hub_download
+
+    return hf_hub_download(repo_id=repo_id, filename=filename)
+
+
+def _load_matching_state_dict(target_model: nn.Module, src_state: Dict[str, torch.Tensor]) -> int:
+    """Copy parameters whose names and tensor shapes match, slicing class heads if 11->10."""
+    dst_state = target_model.state_dict()
+    matched = {}
+    for k, v in src_state.items():
+        if k not in dst_state:
+            continue
+        dst_shape = dst_state[k].shape
+        if dst_shape == v.shape:
+            matched[k] = v
+        elif v.ndim >= 1 and dst_shape[1:] == v.shape[1:] and v.shape[0] > dst_shape[0]:
+            # e.g., VisDrone-11 (with 'others' at index 10) -> VisDrone-10
+            matched[k] = v[: dst_shape[0]].clone()
+    target_model.load_state_dict(matched, strict=False)
+    return len(matched)
+
+
+@MODELS.register_module(name="VisDroneBenchYOLO11n", force=True)
+class VisDroneBenchYOLO11n(BaseModel):
+    """Ultralytics YOLOv11n wrapped for BaseModel training, validation, and inference.
+
+    Supports loading:
+      - HuggingFace VisDrone checkpoint: ``pretrained="hf:dronefreak/visdrone-yolo11n"``
+      - Standard COCO pretrained weights: ``pretrained="yolo11n.pt"`` (transfers backbone/neck/DFL)
+      - Local ``.pt`` checkpoint path
+      - ``pretrained=None`` for random initialization
+
+    Args:
+        num_classes: Number of detection classes (10 for VisDrone).
+        pretrained: Weight source (``"hf:dronefreak/visdrone-yolo11n"``, ``"yolo11n.pt"``, local path, or None).
+        hf_filename: Filename inside HF repo when using ``hf:...`` (default: ``"best.pt"``).
+        model_cfg: Ultralytics YAML architecture config (default: ``"yolo11n.yaml"``).
+        box_weight: Box regression loss gain (DetectionBench/Ultralytics default: 7.5).
+        cls_weight: Classification loss gain (DetectionBench/Ultralytics default: 0.5).
+        dfl_weight: Distribution Focal Loss gain (DetectionBench/Ultralytics default: 1.5).
+        conf_threshold: Confidence threshold for NMS during prediction.
+        nms_threshold: IoU threshold for NMS during prediction.
+        max_det: Maximum detections per image after NMS.
+    """
+
+    def __init__(
+        self,
+        num_classes: int = 10,
+        pretrained: Optional[str] = "yolo11n.pt",
+        hf_filename: str = "best.pt",
+        model_cfg: str = "yolo11n.yaml",
+        box_weight: float = 7.5,
+        cls_weight: float = 0.5,
+        dfl_weight: float = 1.5,
+        conf_threshold: float = 0.25,
+        nms_threshold: float = 0.45,
+        max_det: int = 300,
+    ):
+        super().__init__()
+        from ultralytics import YOLO
+        from ultralytics.nn.tasks import DetectionModel
+        from ultralytics.utils.loss import v8DetectionLoss
+
+        self.num_classes = int(num_classes)
+        self.pretrained = pretrained
+        self.box_weight = float(box_weight)
+        self.cls_weight = float(cls_weight)
+        self.dfl_weight = float(dfl_weight)
+        self.conf_threshold = float(conf_threshold)
+        self.nms_threshold = float(nms_threshold)
+        self.max_det = int(max_det)
+
+        # Build target nc=num_classes DetectionModel
+        self.yolo_model = DetectionModel(model_cfg, nc=self.num_classes, verbose=False)
+        self._has_pretrained_weights = False
+
+        if pretrained:
+            weights_path = pretrained
+            if isinstance(pretrained, str) and pretrained.startswith("hf:"):
+                repo_id = pretrained[len("hf:") :]
+                weights_path = _resolve_hf_weights(repo_id, filename=hf_filename)
+
+            if os.path.isfile(weights_path) or not pretrained.startswith("hf:"):
+                src_yolo = YOLO(weights_path)
+                src_model = src_yolo.model
+                if getattr(src_model, "nc", None) == self.num_classes:
+                    self.yolo_model.load_state_dict(src_model.state_dict(), strict=True)
+                else:
+                    _load_matching_state_dict(self.yolo_model, src_model.state_dict())
+                self._has_pretrained_weights = True
+
+        # Ensure all parameters are trainable when fine-tuning
+        for p in self.yolo_model.parameters():
+            p.requires_grad = True
+
+        # Attach loss hyperparameters expected by v8DetectionLoss
+        self.yolo_model.args = SimpleNamespace(
+            box=self.box_weight,
+            cls=self.cls_weight,
+            dfl=self.dfl_weight,
+        )
+        self.criterion = v8DetectionLoss(self.yolo_model)
+
+    def init_weights(self) -> None:
+        """Preserve pretrained weights if loaded; otherwise initialize from scratch."""
+        if self._has_pretrained_weights:
+            return
+        super().init_weights()
+
+    @staticmethod
+    def _format_targets(
+        targets: Optional[List[Dict[str, Any]]],
+        device: torch.device,
+    ) -> Dict[str, torch.Tensor]:
+        """Convert BaseModel list-of-dicts targets to Ultralytics v8DetectionLoss batch dict."""
+        if not targets:
+            return {
+                "batch_idx": torch.zeros((0,), dtype=torch.float32, device=device),
+                "cls": torch.zeros((0, 1), dtype=torch.float32, device=device),
+                "bboxes": torch.zeros((0, 4), dtype=torch.float32, device=device),
+            }
+
+        batch_idx_list: List[torch.Tensor] = []
+        cls_list: List[torch.Tensor] = []
+        box_list: List[torch.Tensor] = []
+
+        for i, tgt in enumerate(targets):
+            boxes = tgt.get("boxes")
+            labels = tgt.get("labels")
+            if boxes is None or labels is None or len(boxes) == 0:
+                continue
+            n = len(boxes)
+            batch_idx_list.append(torch.full((n,), float(i), dtype=torch.float32, device=device))
+            cls_list.append(labels.to(device=device, dtype=torch.float32).view(-1, 1))
+            box_list.append(boxes.to(device=device, dtype=torch.float32).view(-1, 4))
+
+        if not batch_idx_list:
+            return {
+                "batch_idx": torch.zeros((0,), dtype=torch.float32, device=device),
+                "cls": torch.zeros((0, 1), dtype=torch.float32, device=device),
+                "bboxes": torch.zeros((0, 4), dtype=torch.float32, device=device),
+            }
+
+        return {
+            "batch_idx": torch.cat(batch_idx_list, dim=0),
+            "cls": torch.cat(cls_list, dim=0),
+            "bboxes": torch.cat(box_list, dim=0),
+        }
+
+    def _sync_criterion_device(self, device: torch.device) -> None:
+        """Ensure v8DetectionLoss non-module tensors (proj, device) match input device."""
+        if getattr(self.criterion, "device", None) != device:
+            self.criterion.device = device
+        if hasattr(self.criterion, "proj") and self.criterion.proj.device != device:
+            self.criterion.proj = self.criterion.proj.to(device)
+
+    def forward_train(
+        self,
+        inputs: torch.Tensor,
+        targets: Optional[List[Dict[str, Any]]] = None,
+        **kwargs: Any,
+    ) -> Dict[str, torch.Tensor]:
+        """Compute YOLOv11n detection loss (box + cls + dfl)."""
+        self.yolo_model.train()
+        self._sync_criterion_device(inputs.device)
+        preds = self.yolo_model(inputs)
+        batch = self._format_targets(targets, device=inputs.device)
+
+        loss_vec, loss_items = self.criterion(preds, batch)
+        total_loss = loss_vec.sum()
+
+        return {
+            "loss": total_loss,
+            "loss_box": loss_items["box_loss"].detach(),
+            "loss_cls": loss_items["cls_loss"].detach(),
+            "loss_dfl": loss_items["dfl_loss"].detach(),
+        }
+
+    @torch.no_grad()
+    def forward_val(
+        self,
+        inputs: torch.Tensor,
+        targets: Optional[List[Dict[str, Any]]] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Compute predictions and (when targets are provided) validation losses."""
+        preds = self.predict(inputs, **kwargs)
+        output: Dict[str, Any] = {"preds": preds}
+
+        if targets is not None:
+            was_training = self.yolo_model.training
+            self.yolo_model.train()
+            self._sync_criterion_device(inputs.device)
+            raw_preds = self.yolo_model(inputs)
+            batch = self._format_targets(targets, device=inputs.device)
+            loss_vec, loss_items = self.criterion(raw_preds, batch)
+            if not was_training:
+                self.yolo_model.eval()
+
+            output["loss"] = loss_vec.sum()
+            output["loss_box"] = loss_items["box_loss"].detach()
+            output["loss_cls"] = loss_items["cls_loss"].detach()
+            output["loss_dfl"] = loss_items["dfl_loss"].detach()
+
+        return output
+
+    @torch.no_grad()
+    def predict(
+        self,
+        inputs: torch.Tensor,
+        conf_threshold: Optional[float] = None,
+        nms_threshold: Optional[float] = None,
+        max_det: Optional[int] = None,
+        **kwargs: Any,
+    ) -> List[Dict[str, torch.Tensor]]:
+        """Run inference + NMS and return normalized [cx, cy, w, h] detections per image."""
+        from ultralytics.utils.nms import non_max_suppression
+
+        self.yolo_model.eval()
+        conf_t = self.conf_threshold if conf_threshold is None else float(conf_threshold)
+        iou_t = self.nms_threshold if nms_threshold is None else float(nms_threshold)
+        max_d = self.max_det if max_det is None else int(max_det)
+
+        raw_out = self.yolo_model(inputs)
+        nms_results = non_max_suppression(
+            raw_out,
+            conf_thres=conf_t,
+            iou_thres=iou_t,
+            max_det=max_d,
+        )
+
+        _, _, img_h, img_w = inputs.shape
+        outputs: List[Dict[str, torch.Tensor]] = []
+
+        for det in nms_results:
+            if det is None or len(det) == 0:
+                outputs.append(
+                    {
+                        "boxes": torch.zeros((0, 4), dtype=torch.float32, device=inputs.device),
+                        "scores": torch.zeros((0,), dtype=torch.float32, device=inputs.device),
+                        "labels": torch.zeros((0,), dtype=torch.long, device=inputs.device),
+                    }
+                )
+                continue
+
+            x1, y1, x2, y2 = det[:, 0], det[:, 1], det[:, 2], det[:, 3]
+            cx = ((x1 + x2) * 0.5) / float(img_w)
+            cy = ((y1 + y2) * 0.5) / float(img_h)
+            bw = (x2 - x1) / float(img_w)
+            bh = (y2 - y1) / float(img_h)
+            boxes_cxcywh = torch.stack([cx, cy, bw, bh], dim=-1).clamp(0.0, 1.0)
+
+            outputs.append(
+                {
+                    "boxes": boxes_cxcywh,
+                    "scores": det[:, 4].float(),
+                    "labels": det[:, 5].long(),
+                }
+            )
+
+        return outputs
