@@ -12,7 +12,7 @@ Paper-focused design:
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -49,11 +49,16 @@ class MicroPatchEncoder(nn.Module):
             nn.SiLU(inplace=True),
         )
 
-    def forward(self, patches: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, patches: torch.Tensor, return_spatial: bool = False
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         x = self.block2(self.block1(self.stem(patches)))
         gap = x.mean(dim=(2, 3))
         gmp = x.amax(dim=(2, 3))
-        return self.head(torch.cat([gap, gmp], dim=-1))
+        emb = self.head(torch.cat([gap, gmp], dim=-1))
+        if return_spatial:
+            return emb, x
+        return emb
 
 
 class DeformableHRPatchSampler(nn.Module):
@@ -75,6 +80,9 @@ class DeformableHRPatchSampler(nn.Module):
         branch_drop_prob: float = 0.2,
         layer_scale_init: float = 0.1,
         use_patch_cls_loss: bool = True,
+        use_sparse_subhead: bool = True,
+        reg_max: int = 16,
+        sub_grid_size: int = 4,
     ):
         super().__init__()
         self.p3_channels = int(p3_channels)
@@ -88,6 +96,9 @@ class DeformableHRPatchSampler(nn.Module):
         self.spread_local_3x3 = bool(spread_local_3x3)
         self.branch_drop_prob = float(branch_drop_prob)
         self.use_patch_cls_loss = bool(use_patch_cls_loss)
+        self.use_sparse_subhead = bool(use_sparse_subhead)
+        self.reg_max = int(reg_max)
+        self.sub_grid_size = max(2, int(sub_grid_size))
 
         if class_focus_weights is None:
             class_focus_weights = [2.0, 2.0, 3.0, 0.3, 1.2, 1.5, 3.0, 3.0, 0.8, 2.0]
@@ -134,6 +145,41 @@ class DeformableHRPatchSampler(nn.Module):
         gy, gx = torch.meshgrid(lin, lin, indexing="ij")
         base_grid = torch.stack([gx, gy], dim=-1).view(1, 1, self.patch_size, self.patch_size, 2)
         self.register_buffer("base_grid", base_grid, persistent=False)
+
+        # Optional 4x4 Sparse High-Res Sub-Head directly on each patch's spatial map (torch.cat to Detect head)
+        if self.use_sparse_subhead:
+            gn = min(8, p3_channels)
+            self.sub_box_ctx = nn.Linear(p3_channels, p3_channels)
+            self.sub_cls_ctx = nn.Linear(p3_channels, p3_channels)
+            self.sub_box_refine = nn.Sequential(
+                nn.Conv2d(p3_channels, p3_channels, kernel_size=3, padding=1, groups=p3_channels, bias=False),
+                nn.Conv2d(p3_channels, p3_channels, kernel_size=1, bias=False),
+                nn.GroupNorm(gn, p3_channels),
+                nn.SiLU(inplace=True),
+            )
+            self.sub_cls_refine = nn.Sequential(
+                nn.Conv2d(p3_channels, p3_channels, kernel_size=3, padding=1, groups=p3_channels, bias=False),
+                nn.Conv2d(p3_channels, p3_channels, kernel_size=1, bias=False),
+                nn.GroupNorm(gn, p3_channels),
+                nn.SiLU(inplace=True),
+            )
+            self.sub_cv2 = nn.Conv2d(p3_channels, 4 * self.reg_max, kernel_size=1)
+            self.sub_cv3 = nn.Conv2d(p3_channels, num_classes, kernel_size=1)
+            nn.init.constant_(self.sub_cv2.bias, 1.0)
+            nn.init.constant_(self.sub_cv3.bias, -5.0)
+
+            g = self.sub_grid_size
+            sub_lin = (torch.arange(g, dtype=torch.float32) + 0.5) / float(g) * 2.0 - 1.0
+            sy, sx = torch.meshgrid(sub_lin, sub_lin, indexing="ij")
+            sub_grid_uv = torch.stack([sx, sy], dim=-1).view(1, 1, g * g, 2)
+            self.register_buffer("sub_grid_uv", sub_grid_uv, persistent=False)
+        else:
+            self.sub_box_ctx = None
+            self.sub_cls_ctx = None
+            self.sub_box_refine = None
+            self.sub_cls_refine = None
+            self.sub_cv2 = None
+            self.sub_cv3 = None
 
     def _select_topk_locations(
         self,
@@ -274,7 +320,12 @@ class DeformableHRPatchSampler(nn.Module):
                 .view(bs * k_eff, 3, self.patch_size, self.patch_size)
             )
 
-            patch_emb = self.drop(self.patch_encoder(patches).view(bs, k_eff, c3))
+            if self.use_sparse_subhead:
+                raw_emb, spatial_feat = self.patch_encoder(patches, return_spatial=True)
+            else:
+                raw_emb = self.patch_encoder(patches, return_spatial=False)
+                spatial_feat = None
+            patch_emb = self.drop(raw_emb.view(bs, k_eff, c3))
             gate = top_scores.unsqueeze(-1)
 
             delta_box = (self.box_proj(patch_emb) * gate).transpose(1, 2)  # (B, C3, K)
@@ -302,6 +353,50 @@ class DeformableHRPatchSampler(nn.Module):
             p3_box_out = (p3_box_f + map_box).to(dtype=orig_dtype)
             p3_cls_out = (p3_cls_f + map_cls).to(dtype=orig_dtype)
 
+            # Optional 4x4 Sparse High-Res Sub-Head directly on each patch's spatial map
+            sub_out: Dict[str, Any] = {}
+            if self.use_sparse_subhead and spatial_feat is not None:
+                g = self.sub_grid_size
+                if spatial_feat.shape[-2:] != (g, g):
+                    spatial_feat = F.adaptive_avg_pool2d(spatial_feat, (g, g))
+                gg = g * g
+                p3_cls_flat = p3_cls_f.flatten(2)  # (B, C3, N3)
+                p3_cls_sel = torch.gather(p3_cls_flat, dim=2, index=gather_idx).transpose(1, 2)  # (B, K, C3)
+
+                ctx_box = self.sub_box_ctx(p3_sel).reshape(bs * k_eff, c3, 1, 1)
+                ctx_cls = self.sub_cls_ctx(p3_cls_sel).reshape(bs * k_eff, c3, 1, 1)
+
+                sub_box_feat = self.sub_box_refine(spatial_feat + ctx_box)
+                sub_cls_feat = self.sub_cls_refine(spatial_feat + ctx_cls)
+
+                sub_boxes_raw = (
+                    self.sub_cv2(sub_box_feat)
+                    .view(bs, k_eff, 4 * self.reg_max, gg)
+                    .permute(0, 2, 1, 3)
+                    .reshape(bs, 4 * self.reg_max, k_eff * gg)
+                )  # (B, 4*reg_max, K*G*G)
+                sub_scores_raw = (
+                    self.sub_cv3(sub_cls_feat)
+                    .view(bs, k_eff, self.num_classes, gg)
+                    .permute(0, 2, 1, 3)
+                    .reshape(bs, self.num_classes, k_eff * gg)
+                )  # (B, num_classes, K*G*G)
+
+                sub_anchors_norm = (
+                    centers_xy[:, :, None, :] + self.sub_grid_uv * radii_xy[:, :, None, :]
+                ).clamp(-1.0, 1.0).reshape(bs, k_eff * gg, 2)  # (B, K*G*G, 2)
+                sub_radii_norm = (
+                    radii_xy[:, :, None, :].expand(-1, -1, gg, -1).reshape(bs, k_eff * gg, 2)
+                )  # (B, K*G*G, 2)
+
+                sub_out = {
+                    "sub_boxes_raw": sub_boxes_raw.to(dtype=orig_dtype),
+                    "sub_scores_raw": sub_scores_raw.to(dtype=orig_dtype),
+                    "sub_anchors_norm": sub_anchors_norm,
+                    "sub_radii_norm": sub_radii_norm,
+                    "sub_grid_size": g,
+                }
+
         patch_info: Dict[str, Any] = {
             "ref_xy": ref_xy,
             "centers_xy": centers_xy,
@@ -310,6 +405,7 @@ class DeformableHRPatchSampler(nn.Module):
             "top_idx": top_idx,
             "num_patches": k_eff,
             "grid_hw": (h3, w3),
+            **sub_out,
         }
         if self.patch_cls_head is not None:
             patch_info["patch_cls_logits"] = self.patch_cls_head(patch_emb)

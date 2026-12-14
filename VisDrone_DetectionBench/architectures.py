@@ -277,8 +277,10 @@ class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
         num_iters: int = 1,
         use_cosine_attn: bool = True,
         slot_dropout: float = 0.1,
+        fusion_mode: str = "film",
+        use_bg_slot_write: bool = False,
         slot_loss_weight: float = 0.3,
-        # Block 2 & 3: Deformable HR Sampler & Controlled Fusion
+        # Block 2 & 3: Deformable HR Sampler, Controlled Fusion & 4x4 Sparse Sub-Head
         num_patches: int = 192,
         patch_size: int = 32,
         base_patch_radius: float = 0.035,
@@ -291,6 +293,8 @@ class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
         branch_drop_prob: float = 0.2,
         layer_scale_init: float = 0.1,
         use_patch_cls_loss: bool = True,
+        use_sparse_subhead: bool = True,
+        sub_grid_size: int = 4,
         patch_loss_weight: float = 0.2,
         patch_cls_loss_weight: float = 0.3,
         **kwargs: Any,
@@ -300,6 +304,7 @@ class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
         self.slot_loss_weight = float(slot_loss_weight)
         self.patch_loss_weight = float(patch_loss_weight)
         self.patch_cls_loss_weight = float(patch_cls_loss_weight)
+        reg_max = int(self.yolo_model.model[-1].reg_max)
 
         self.slot_guidance = SlotGuidanceModule(
             in_channels=(64, 128, 256),
@@ -309,6 +314,8 @@ class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
             num_iters=num_iters,
             use_cosine_attn=use_cosine_attn,
             slot_dropout=slot_dropout,
+            fusion_mode=fusion_mode,
+            use_bg_slot_write=use_bg_slot_write,
         )
         self.slot_criterion = SlotGuidanceLoss(num_classes=num_classes)
         self.patch_sampler = DeformableHRPatchSampler(
@@ -326,6 +333,9 @@ class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
             branch_drop_prob=branch_drop_prob,
             layer_scale_init=layer_scale_init,
             use_patch_cls_loss=use_patch_cls_loss,
+            use_sparse_subhead=use_sparse_subhead,
+            reg_max=reg_max,
+            sub_grid_size=sub_grid_size,
         )
 
     def _prepare_lr_input(self, inputs: torch.Tensor) -> Tuple[torch.Tensor, Tuple[int, int]]:
@@ -352,11 +362,13 @@ class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
         x_lr, lr_size = self._prepare_lr_input(inputs)
         _, p3, p4, p5 = _run_ultralytics_backbone_neck(self.yolo_model, x_lr)
         box_feats = [p3, p4, p5]
-        cls_feats = [p3, p4, p5]
         head = self.yolo_model.model[-1]
 
+        # 1. Post-Neck Decoupled Slot Attention + FiLM/Residual modulation on cls_feats
         slot_info = self.slot_guidance([p3, p4, p5])
+        cls_feats = list(slot_info["cls_feats"])
 
+        # 2. Deformable HR Micro-Patch Sampling (P3 residual + optional 4x4 Sparse Sub-Head)
         if use_patch:
             conf_map = None
             if guidance_mode == "conf":
@@ -386,29 +398,133 @@ class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
             [head.cv3[i](cls_feats[i]).view(bs, self.num_classes, -1) for i in range(head.nl)],
             dim=-1,
         )
+
+        # 3. Append 4x4 Sparse High-Res Sub-Head predictions (K*G*G sub-anchors) via torch.cat
+        p_info = slot_info.get("patch_info")
+        if p_info is not None and "sub_boxes_raw" in p_info:
+            boxes_raw = torch.cat([boxes_raw, p_info["sub_boxes_raw"]], dim=-1)
+            scores_raw = torch.cat([scores_raw, p_info["sub_scores_raw"]], dim=-1)
+
         return box_feats, boxes_raw, scores_raw, slot_info, lr_size
+
+    def _build_anchors_and_strides(
+        self,
+        feats: List[torch.Tensor],
+        slot_info: Dict[str, Any],
+        lr_size: Tuple[int, int],
+        bs: int,
+        device: torch.device,
+    ) -> Tuple[torch.Tensor, torch.Tensor, bool]:
+        """Build anchor points & strides for [P3, P4, P5] + optional K*G*G sparse sub-anchors."""
+        from ultralytics.utils.tal import make_anchors
+
+        head = self.yolo_model.model[-1]
+        a_raw, s_raw = make_anchors(feats, head.stride, 0.5)
+        anchors_p = (a_raw * s_raw).to(device)  # (N_345, 2)
+        strides_p = s_raw.to(device)            # (N_345, 1)
+
+        p_info = slot_info.get("patch_info")
+        if p_info is not None and "sub_anchors_norm" in p_info:
+            lr_h, lr_w = float(lr_size[0]), float(lr_size[1])
+            g = float(p_info["sub_grid_size"])
+            sub_norm = p_info["sub_anchors_norm"].detach().to(device)  # (B, N_sub, 2) in [-1, 1]
+            sub_anchors_px = torch.stack(
+                [
+                    (sub_norm[..., 0] + 1.0) * 0.5 * lr_w,
+                    (sub_norm[..., 1] + 1.0) * 0.5 * lr_h,
+                ],
+                dim=-1,
+            )
+            sub_radii = p_info["sub_radii_norm"].detach().to(device)
+            stride_x = sub_radii[..., 0] * lr_w / g
+            stride_y = sub_radii[..., 1] * lr_h / g
+            sub_strides = (0.5 * (stride_x + stride_y)).clamp(min=1.0).unsqueeze(-1)  # (B, N_sub, 1)
+
+            ap_px = torch.cat([anchors_p.unsqueeze(0).expand(bs, -1, -1), sub_anchors_px], dim=1)
+            st_px = torch.cat([strides_p.unsqueeze(0).expand(bs, -1, -1), sub_strides], dim=1)
+            return ap_px, st_px, True
+
+        return anchors_p, strides_p, False
 
     def forward_train(self, inputs: torch.Tensor, targets=None, **kwargs: Any) -> Dict[str, torch.Tensor]:
         self.yolo_model.train()
         self._sync_criterion_device(inputs.device)
         inputs, targets = self._prepare_batch(inputs, targets, is_train=True)
 
+        bs = inputs.shape[0]
+        device = inputs.device
         feats, boxes_raw, scores_raw, slot_info, lr_size = self.forward_features_and_head(inputs)
-        batch = self._format_targets(targets, device=inputs.device)
-        preds = {"boxes": boxes_raw, "scores": scores_raw, "feats": feats}
+        ap_px, st_px, has_sub = self._build_anchors_and_strides(feats, slot_info, lr_size, bs, device)
+        aux_scale = self.nbs if self.nbs > 0 else float(bs)
 
-        loss_vec, loss_items = self.criterion(preds, batch)
-        total_loss = self._scale_det_loss(loss_vec, inputs.shape[0])
-        out: Dict[str, torch.Tensor] = {
-            "loss": total_loss,
-            "loss_box": loss_items["box_loss"].detach(),
-            "loss_cls": loss_items["cls_loss"].detach(),
-            "loss_dfl": loss_items["dfl_loss"].detach(),
-        }
+        if has_sub:
+            pred_distri = boxes_raw.permute(0, 2, 1).contiguous()
+            pred_scores = scores_raw.permute(0, 2, 1).contiguous()
+            dtype = pred_scores.dtype
+            ap_grid = (ap_px / st_px).to(dtype)
+            pred_bboxes_grid = self.criterion.bbox_decode(ap_grid, pred_distri)
+
+            gt_bboxes, gt_labels, mask_gt = _prepare_gt_xyxy(targets, lr_size, device)
+            gt_bboxes_t = gt_bboxes.to(dtype)
+            mask_gt_t = mask_gt.to(dtype)
+
+            loss_box_acc = torch.zeros((), device=device, dtype=torch.float32)
+            loss_cls_acc = torch.zeros((), device=device, dtype=torch.float32)
+            loss_dfl_acc = torch.zeros((), device=device, dtype=torch.float32)
+            imgsz_t = torch.tensor(lr_size, device=device, dtype=dtype)
+
+            for b in range(bs):
+                _, target_bboxes, target_scores, fg_mask, _ = self.criterion.assigner(
+                    pred_scores[b : b + 1].detach().sigmoid(),
+                    (pred_bboxes_grid[b : b + 1].detach() * st_px[b : b + 1]).type(gt_bboxes_t.dtype),
+                    ap_px[b],
+                    gt_labels[b : b + 1],
+                    gt_bboxes_t[b : b + 1],
+                    mask_gt_t[b : b + 1],
+                )
+                target_scores_sum = max(target_scores.sum(), 1)
+                loss_cls_acc = loss_cls_acc + (
+                    self.criterion.bce(pred_scores[b : b + 1], target_scores.to(dtype)).sum() / target_scores_sum
+                )
+                if fg_mask.sum():
+                    lb, ld = self.criterion.bbox_loss(
+                        pred_distri[b : b + 1],
+                        pred_bboxes_grid[b : b + 1],
+                        ap_grid[b],
+                        target_bboxes / st_px[b : b + 1],
+                        target_scores,
+                        target_scores_sum,
+                        fg_mask,
+                        imgsz_t,
+                        st_px[b],
+                    )
+                    loss_box_acc = loss_box_acc + lb
+                    loss_dfl_acc = loss_dfl_acc + ld
+
+            loss_box = (loss_box_acc / max(bs, 1)) * self.box_weight
+            loss_cls = (loss_cls_acc / max(bs, 1)) * self.cls_weight
+            loss_dfl = (loss_dfl_acc / max(bs, 1)) * self.dfl_weight
+            total_loss = (loss_box + loss_cls + loss_dfl) * aux_scale
+            out: Dict[str, torch.Tensor] = {
+                "loss": total_loss,
+                "loss_box": loss_box.detach(),
+                "loss_cls": loss_cls.detach(),
+                "loss_dfl": loss_dfl.detach(),
+            }
+        else:
+            batch = self._format_targets(targets, device=device)
+            preds = {"boxes": boxes_raw, "scores": scores_raw, "feats": feats}
+            loss_vec, loss_items = self.criterion(preds, batch)
+            total_loss = self._scale_det_loss(loss_vec, bs)
+            out = {
+                "loss": total_loss,
+                "loss_box": loss_items["box_loss"].detach(),
+                "loss_cls": loss_items["cls_loss"].detach(),
+                "loss_dfl": loss_items["dfl_loss"].detach(),
+            }
+            gt_bboxes, gt_labels, mask_gt = _prepare_gt_xyxy(targets, lr_size, device)
 
         if targets is not None:
-            aux_scale = self.nbs if self.nbs > 0 else float(inputs.shape[0])
-            gt_bboxes, gt_labels, mask_gt = _prepare_gt_xyxy(targets, lr_size, inputs.device)
             if self.slot_loss_weight > 0:
                 sl = self.slot_criterion(slot_info, gt_bboxes, gt_labels, mask_gt, lr_size)
                 out["loss"] = out["loss"] + aux_scale * self.slot_loss_weight * sl["loss_slot"]
@@ -466,7 +582,7 @@ class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
         n_th = self.nms_threshold if nms_threshold is None else float(nms_threshold)
         m_det = self.max_det if max_det is None else int(max_det)
 
-        feats, boxes_raw, scores_raw, _, (lr_h, lr_w) = self.forward_features_and_head(
+        feats, boxes_raw, scores_raw, slot_info, (lr_h, lr_w) = self.forward_features_and_head(
             inputs,
             use_patch=use_patch,
             guidance_mode=guidance_mode,
@@ -475,9 +591,7 @@ class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
             k_override=k_override,
         )
         head = self.yolo_model.model[-1]
-        a_raw, s_raw = make_anchors(feats, head.stride, 0.5)
-        ap = (a_raw * s_raw).to(inputs.device)
-        st = s_raw.to(inputs.device)
+        ap, st, _ = self._build_anchors_and_strides(feats, slot_info, (lr_h, lr_w), inputs.shape[0], inputs.device)
 
         return _decode_and_nms(
             boxes_raw, scores_raw, ap, st, head.dfl, lr_h, lr_w, c_th, n_th, m_det, multi_label, max_nms

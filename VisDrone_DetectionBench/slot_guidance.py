@@ -65,6 +65,8 @@ class SlotGuidanceModule(nn.Module):
         num_iters: int = 1,
         use_cosine_attn: bool = True,
         slot_dropout: float = 0.1,
+        fusion_mode: str = "film",
+        use_bg_slot_write: bool = False,
     ):
         super().__init__()
         self.in_channels = tuple(in_channels)
@@ -72,6 +74,9 @@ class SlotGuidanceModule(nn.Module):
         self.num_classes = int(num_classes)
         self.num_iters = max(1, int(num_iters))
         self.use_cosine_attn = bool(use_cosine_attn)
+        self.fusion_mode = str(fusion_mode).lower()
+        assert self.fusion_mode in ("film", "residual", "none"), f"Unsupported fusion_mode: {fusion_mode}"
+        self.use_bg_slot_write = bool(use_bg_slot_write)
         self.scale = slot_dim ** -0.5
 
         if isinstance(num_prototypes, (list, tuple)):
@@ -133,6 +138,26 @@ class SlotGuidanceModule(nn.Module):
             self.gru = None
             self.mlp = None
 
+        # Post-Neck Decoupled Slot -> Classification Feature Modulators (Zero-Init FiLM or Residual)
+        self.slot_drop = nn.Dropout2d(slot_dropout) if slot_dropout > 0.0 else nn.Identity()
+        if self.fusion_mode == "film":
+            self.modulators = nn.ModuleList([
+                nn.Conv2d(slot_dim, 2 * ch, kernel_size=1, bias=True)
+                for ch in self.in_channels
+            ])
+        elif self.fusion_mode == "residual":
+            self.modulators = nn.ModuleList([
+                nn.Conv2d(slot_dim, ch, kernel_size=1, bias=True)
+                for ch in self.in_channels
+            ])
+        else:
+            self.modulators = None
+
+        if self.modulators is not None:
+            for m in self.modulators:
+                nn.init.zeros_(m.weight)
+                nn.init.zeros_(m.bias)
+
     def _aggregate_prototypes(self, dots_sub: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Aggregate M_c sub-slot logits per class into (B, C+1, N) logits & softmax posterior."""
         fg_sub = dots_sub[:, : self.num_fg_slots, :] + self.proto_prior_bias
@@ -146,19 +171,23 @@ class SlotGuidanceModule(nn.Module):
         return dots_cls, attn_ori
 
     def forward(self, feats: List[torch.Tensor]) -> Dict[str, Any]:
-        """Compute multi-scale semantic slot attention maps from [P3, P4, P5]."""
+        """Compute multi-scale semantic slot attention maps and FiLM/Residual-modulated cls_feats from [P3, P4, P5]."""
         bs = feats[0].shape[0]
+        orig_dtype = feats[0].dtype
         tokens_list: List[torch.Tensor] = []
         resolutions: List[Tuple[int, int]] = []
+        counts: List[int] = []
 
         for proj, f in zip(self.proj_in, feats):
             h, w = int(f.shape[2]), int(f.shape[3])
             resolutions.append((h, w))
+            counts.append(h * w)
             p = proj(f) + self.pos_embed(f)
             tokens_list.append(p.flatten(2).transpose(1, 2))  # (B, H*W, D)
 
         tokens = torch.cat(tokens_list, dim=1)  # (B, N, D)
         with torch.amp.autocast(device_type=tokens.device.type, enabled=False):
+            feats_f = [torch.nan_to_num(f.float(), nan=0.0, posinf=1e4, neginf=-1e4) for f in feats]
             x = self.norm_input(tokens.float())
             k = self.to_k(x)  # (B, N, D)
             v = self.to_v(x) if self.to_v is not None else None  # (B, N, D)
@@ -190,7 +219,33 @@ class SlotGuidanceModule(nn.Module):
 
             dots_cls, attn_ori = self._aggregate_prototypes(dots_sub)
 
+            # Post-Neck Decoupled Slot Broadcast -> FiLM / Residual modulation on cls_feats only
+            if self.modulators is not None:
+                attn_sub = F.softmax(dots_sub, dim=1)  # (B, S, N)
+                s_write = self.num_slots if self.use_bg_slot_write else self.num_fg_slots
+                slot_broadcast = torch.einsum(
+                    "bsd,bsn->bdn", slots[:, :s_write, :], attn_sub[:, :s_write, :]
+                )  # (B, D, N)
+
+                cls_feats: List[torch.Tensor] = []
+                offset = 0
+                for i, (f, (h, w), n_i) in enumerate(zip(feats_f, resolutions, counts)):
+                    slot_map_i = slot_broadcast[:, :, offset : offset + n_i].view(bs, self.slot_dim, h, w)
+                    offset += n_i
+                    slot_map_i = self.slot_drop(slot_map_i)
+
+                    if self.fusion_mode == "film":
+                        delta_gamma, delta_beta = self.modulators[i](slot_map_i).chunk(2, dim=1)
+                        # Bound FiLM scale [0.5, 1.5] and shift [-0.5, +0.5] for stable P3/P4/P5 cls stats
+                        f_cls = f * (1.0 + 0.5 * torch.tanh(delta_gamma)) + 0.5 * torch.tanh(delta_beta)
+                    else:
+                        f_cls = f + self.modulators[i](slot_map_i)
+                    cls_feats.append(f_cls.to(dtype=orig_dtype))
+            else:
+                cls_feats = list(feats)
+
         return {
+            "cls_feats": cls_feats,    # List[(B, C_i, H_i, W_i)] modulated for head.cv3
             "attn_ori": attn_ori,      # (B, C+1, N)
             "dots": dots_cls,          # (B, C+1, N)
             "resolutions": resolutions,

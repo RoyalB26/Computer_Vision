@@ -71,6 +71,10 @@ model:
   gpu_translate: 0.1
   gpu_hflip_prob: 0.5
   gpu_erasing: 0.4
+  fusion_mode: film
+  use_bg_slot_write: false
+  use_sparse_subhead: true
+  sub_grid_size: 4
 data:
   train:
     dataset:

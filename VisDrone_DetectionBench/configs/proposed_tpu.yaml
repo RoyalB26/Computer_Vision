@@ -61,6 +61,10 @@ model:
   use_patch_cls_loss: true
   patch_loss_weight: 0.2
   patch_cls_loss_weight: 0.3
+  fusion_mode: film
+  use_bg_slot_write: false
+  use_sparse_subhead: true
+  sub_grid_size: 4
 data:
   train:
     dataset:
