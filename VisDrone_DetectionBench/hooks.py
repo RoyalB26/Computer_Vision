@@ -38,7 +38,12 @@ class DetectionBenchWarmupCloseMosaicHook(BaseHook):
         self._mosaic_closed = False
 
     def before_train(self, trainer: "BaseTrainer") -> None:
-        self._base_lrs = [float(pg["lr"]) for pg in trainer.optimizer.param_groups]
+        # Use initial_lr / lr_scheduler.base_lrs so --resume mid-warmup preserves the true base LR (e.g. 0.01)
+        sched_base = getattr(trainer.lr_scheduler, "base_lrs", None) if trainer.lr_scheduler is not None else None
+        if sched_base and len(sched_base) == len(trainer.optimizer.param_groups):
+            self._base_lrs = [float(lr) for lr in sched_base]
+        else:
+            self._base_lrs = [float(pg.get("initial_lr", pg["lr"])) for pg in trainer.optimizer.param_groups]
         self._mosaic_closed = False
 
     def before_epoch(self, trainer: "BaseTrainer") -> None:
