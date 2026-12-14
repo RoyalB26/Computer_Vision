@@ -5,8 +5,8 @@ Self-contained implementation for VisDrone_DetectionBench with strict FP32 / NaN
   - LightweightSlotAttention: Multi-prototype sub-slots, cosine attention, sparse attn_norm,
     ASA Presence Gate log-bias, and NaN-safe logit clamping [-30, 30] in float32.
   - PostNeckSlotFiLMRefiner (alias: SlotGuidanceModule): GroupNorm lateral projections,
-    ASA Presence Gate (GAP + Top-K Mean), MUFASA coarse-to-fine T>=2 with zero-init iter_gate
-    & implicit diff, zero-init FiLM/Residual modulation, and optional logit_prior.
+    ASA Presence Gate (GAP + Top-K Mean), 1-step multi-scale Slot Attention,
+    zero-init FiLM/Residual modulation, and optional logit_prior.
   - SlotAuxiliaryLoss (alias: SlotGuidanceLoss): Balanced multi-scale BG/FG BCE-with-logits,
     inactive class suppression, overlap soft-target Dice + Positive CE with class-frequency
     EMA weighting, optional inscribed ellipse mask, sub-slot orthogonality, and ASA presence BCE.
@@ -245,7 +245,7 @@ class PostNeckSlotFiLMRefiner(nn.Module):
 
     1. Projects (P3, P4, P5) from Neck to `slot_dim` with GroupNorm + 2D Sine PosEmb + Level Embed.
     2. Optional ASA Presence Gate (GAP + Top-K Mean over projected maps).
-    3. Runs LightweightSlotAttention (optional MUFASA coarse-to-fine T>=2 with zero-init iter_gate).
+    3. Runs single-step LightweightSlotAttention over all multi-scale tokens (P3 + P4 + P5).
     4. Broadcasts sub-slots back to (P3, P4, P5) gated by `presence_gate`.
     5. Modulates classification features via Zero-Init FiLM:
          F_cls = F * (1 + 0.5 * tanh(d_gamma)) + 0.5 * tanh(d_beta)
@@ -258,8 +258,6 @@ class PostNeckSlotFiLMRefiner(nn.Module):
         num_classes: int = 10,
         slot_dim: int = 64,
         num_prototypes: Union[int, List[int], Tuple[int, ...]] = (2, 2, 2, 1, 2, 3, 3, 3, 2, 2),
-        num_iters: int = 1,
-        use_implicit_diff: bool = True,
         fusion_mode: str = "film",
         use_bg_slot_write: bool = False,
         use_logit_prior: bool = False,
@@ -281,8 +279,6 @@ class PostNeckSlotFiLMRefiner(nn.Module):
         self.in_channels = tuple(in_channels)
         self.num_classes = int(num_classes)
         self.slot_dim = int(slot_dim)
-        self.num_iters = max(1, int(num_iters))
-        self.use_implicit_diff = bool(use_implicit_diff)
         self.fusion_mode = str(fusion_mode)
         self.use_bg_slot_write = bool(use_bg_slot_write)
         self.use_logit_prior = bool(use_logit_prior)
@@ -332,11 +328,6 @@ class PostNeckSlotFiLMRefiner(nn.Module):
         )
         self.num_prototypes = self.slot_attention.num_prototypes
         self.slot_drop = nn.Dropout2d(slot_dropout)
-
-        if self.num_iters >= 2:
-            self.iter_gate = nn.Parameter(torch.zeros(1, 1, 1))
-        else:
-            self.register_parameter("iter_gate", None)
 
         if self.fusion_mode == "film":
             self.modulators = nn.ModuleList(
@@ -410,27 +401,13 @@ class PostNeckSlotFiLMRefiner(nn.Module):
 
             tokens = torch.cat(tokens_list, dim=1)  # (B, N, D)
 
-            # [MUFASA Coarse-to-Fine T>=2 + Zero-Init Gated Implicit Diff]
-            init_slots = None
-            if self.num_iters >= 2 and len(tokens_list) >= 2:
-                coarse_tokens = torch.cat(tokens_list[1:], dim=1)
-                cur_slots = None
-                for _ in range(self.num_iters - 1):
-                    cur_slots, _, _, _, _ = self.slot_attention(
-                        coarse_tokens, slots=cur_slots, presence_gate=presence_gate
-                    )
-                q0 = self.slot_attention.obj_queries.float().expand(bs, -1, -1)
-                delta = (cur_slots - q0).detach() if self.use_implicit_diff else (cur_slots - q0)
-                gate = torch.tanh(self.iter_gate) if self.iter_gate is not None else 1.0
-                init_slots = q0 + gate * delta
-
             if self.use_checkpoint and self.training:
                 slots_sub, attn_sub, slots, attn_ori, dots = checkpoint(
-                    self.slot_attention, tokens, init_slots, presence_gate, use_reentrant=False
+                    self.slot_attention, tokens, None, presence_gate, use_reentrant=False
                 )
             else:
                 slots_sub, attn_sub, slots, attn_ori, dots = self.slot_attention(
-                    tokens, slots=init_slots, presence_gate=presence_gate
+                    tokens, slots=None, presence_gate=presence_gate
                 )
 
             # Write-back (Broadcast) using rich sub-slots

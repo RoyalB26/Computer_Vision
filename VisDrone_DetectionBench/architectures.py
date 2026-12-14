@@ -270,7 +270,7 @@ class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
 
     Architecture:
       1. Ultralytics YOLO11n Backbone + PANet Neck -> [P3 (64), P4 (128), P5 (256)].
-      2. PostNeckSlotFiLMRefiner (ASA Presence Gate + Multi-Prototype Slot Attention + MUFASA T>=2):
+      2. PostNeckSlotFiLMRefiner (ASA Presence Gate + Multi-Prototype Slot Attention):
          - Modulates ONLY the classification branch (`head.cv3`) via Zero-Init FiLM (or Residual),
            preserving box regression boundaries (`head.cv2`) and pretrained weights at Epoch 0.
       3. Decoupled Slot-Guided Assignment (`assigner_prior_weight`) + FP32 NaN-safe Detection & Slot Losses.
@@ -283,8 +283,6 @@ class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
         # Post-Neck Slot Attention + FiLM + ASA Presence Gate
         slot_dim: int = 64,
         num_prototypes: Union[int, List[int], Tuple[int, ...]] = (2, 2, 2, 1, 2, 3, 3, 3, 2, 2),
-        num_iters: int = 2,
-        use_implicit_diff: bool = True,
         use_cosine_attn: bool = True,
         fusion_mode: str = "film",
         use_bg_slot_write: bool = False,
@@ -324,8 +322,6 @@ class BenchSlotDeformHRYOLO11n(VisDroneBenchYOLO11n):
             num_classes=num_classes,
             slot_dim=slot_dim,
             num_prototypes=num_prototypes,
-            num_iters=num_iters,
-            use_implicit_diff=use_implicit_diff,
             fusion_mode=fusion_mode,
             use_bg_slot_write=use_bg_slot_write,
             use_logit_prior=use_logit_prior,

@@ -24,8 +24,6 @@ model:
   # Post-Neck Slot Attention + FiLM + ASA Presence Gate (VisDrone_yolov11/model.py)
   slot_dim: 64
   num_prototypes: [2, 2, 2, 1, 2, 3, 3, 3, 2, 2]
-  num_iters: 2
-  use_implicit_diff: true
   use_cosine_attn: true
   fusion_mode: film
   use_bg_slot_write: false
