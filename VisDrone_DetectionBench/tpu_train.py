@@ -291,6 +291,29 @@ def _train_worker(index: int, cfg_dict: Dict[str, Any], args_ns: argparse.Namesp
     best_loss = float("inf")
     start_epoch = 0
 
+    if is_xla:
+        autocast_device = "xla"
+        autocast_dtype = torch.bfloat16
+        autocast_enabled = use_bf16
+    elif device.type == "tpu":
+        autocast_device = "tpu"
+        autocast_dtype = torch.bfloat16
+        autocast_enabled = use_bf16
+        if autocast_enabled:
+            try:
+                with torch.amp.autocast(device_type="tpu", dtype=torch.bfloat16):
+                    pass
+            except Exception:
+                autocast_enabled = False
+    elif device.type == "cuda":
+        autocast_device = "cuda"
+        autocast_dtype = torch.bfloat16
+        autocast_enabled = use_bf16
+    else:
+        autocast_device = "cpu"
+        autocast_dtype = torch.bfloat16
+        autocast_enabled = False
+
     if getattr(args_ns, "resume", None) and os.path.isfile(args_ns.resume):
         ckpt_in = torch.load(args_ns.resume, map_location="cpu")
         sd = ckpt_in.get("state_dict", ckpt_in)
@@ -332,9 +355,7 @@ def _train_worker(index: int, cfg_dict: Dict[str, Any], args_ns: argparse.Namesp
             mask_gt = batch["mask_gt"] if is_xla else batch["mask_gt"].to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
-            autocast_device = "xla" if is_xla else ("cuda" if device.type == "cuda" else "cpu")
-            autocast_dtype = torch.bfloat16 if (is_xla or device.type == "cuda") else torch.float32
-            with torch.amp.autocast(device_type=autocast_device, dtype=autocast_dtype, enabled=use_bf16):
+            with torch.amp.autocast(device_type=autocast_device, dtype=autocast_dtype, enabled=autocast_enabled):
                 loss_dict = _forward_model_tpu(
                     model=model,
                     images=images,
