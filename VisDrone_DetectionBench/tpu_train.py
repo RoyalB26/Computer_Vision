@@ -17,6 +17,7 @@ import math
 import os
 import sys
 import time
+import warnings
 from typing import Any, Dict, List, Optional, Tuple
 
 # Ensure workspace root is on sys.path
@@ -38,6 +39,14 @@ from VisDrone_DetectionBench.tpu_loss import (
     TPUPatchGuidanceLoss,
     TPUSlotGuidanceLoss,
 )
+
+
+def _sync_tpu_step(backend: str, xm: Any = None) -> None:
+    """Flush/synchronize TPU device queue so micro-batches never pile up in HBM."""
+    if backend == "torch_xla" and xm is not None:
+        xm.mark_step()
+    elif backend == "torch_tpu" and hasattr(torch, "tpu") and hasattr(torch.tpu, "synchronize"):
+        torch.tpu.synchronize()
 
 
 def _detect_tpu_backend() -> str:
@@ -173,6 +182,11 @@ def _compute_static_anchors(lr_size: Tuple[int, int], device: torch.device) -> T
 
 def _train_worker(index: int, cfg_dict: Dict[str, Any], args_ns: argparse.Namespace, backend: str) -> None:
     """Single-process or XLA multi-core training worker."""
+    # Silence benign torch_tpu 2.14 C++ shim warning on non-leaf intermediate tensors
+    warnings.filterwarnings(
+        "ignore",
+        message=r".*The \.grad attribute of a Tensor that is not a leaf Tensor is being accessed.*",
+    )
     cfg = Config(cfg_dict)
     is_xla = backend == "torch_xla"
 
@@ -383,15 +397,19 @@ def _train_worker(index: int, cfg_dict: Dict[str, Any], args_ns: argparse.Namesp
                     xm.optimizer_step(optimizer)
                 else:
                     optimizer.step()
+                    _sync_tpu_step(backend, xm)
                 optimizer.zero_grad(set_to_none=True)
+            else:
+                # Flush micro-batch graph so activations are freed from TPU HBM before next micro-batch
+                _sync_tpu_step(backend, xm)
 
             if (step + 1) % log_interval == 0 or is_last_step:
-                val_l = float(loss.detach().cpu().item())
+                val_l = float(loss.detach().float().cpu().item())
                 loss_sum += val_l
                 if is_main:
                     dt = time.time() - t0
                     parts = " | ".join(
-                        f"{k}={float(v.detach().cpu().item()):.3f}" for k, v in loss_dict.items() if k != "loss"
+                        f"{k}={float(v.detach().float().cpu().item()):.3f}" for k, v in loss_dict.items() if k != "loss"
                     )
                     print(
                         f"Epoch [{epoch + 1}/{max_epochs}] Step [{step + 1}/{len(train_loader)}] "
