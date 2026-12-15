@@ -29,6 +29,7 @@ if PROJECT_ROOT not in sys.path:
 
 import numpy as np
 import torch
+from tqdm.auto import tqdm
 
 from BaseModel.core.evaluator import BaseComponentEvaluator
 from BaseModel.dataset import build_dataset
@@ -79,6 +80,14 @@ class VisDroneBenchEvaluator(BaseComponentEvaluator):
         self.stats: List[Any] = []
         self._handles: List[Any] = []
         self._t0 = time.perf_counter()
+        self._pbar = tqdm(
+            total=len(self.dataset) if self.max_samples is None else min(len(self.dataset), self.max_samples),
+            desc="Evaluating",
+            dynamic_ncols=True,
+            mininterval=0.5,
+            leave=True,
+            file=sys.stdout,
+        )
 
     def register_probes(self) -> None:
         """Gắn forward hooks vào các module con nếu bạn muốn phân tích nội bộ."""
@@ -91,6 +100,8 @@ class VisDroneBenchEvaluator(BaseComponentEvaluator):
         for h in getattr(self, "_handles", []):
             h.remove()
         self._handles = []
+        if getattr(self, "_pbar", None) is not None:
+            self._pbar.close()
 
     @torch.no_grad()
     def evaluate_sample(self, idx: int, sample: Dict[str, Any]) -> None:
@@ -119,6 +130,7 @@ class VisDroneBenchEvaluator(BaseComponentEvaluator):
             self.iouv,
         )
         self.stats.append((tp, pred_scores.numpy(), pred_labels.numpy(), gt_labels.numpy()))
+        self._pbar.update(1)
 
     def run_ablations(self) -> Dict[str, Any]:
         """Điền các phép thử ablation / counterfactual của riêng bạn tại đây."""
