@@ -28,6 +28,10 @@ if project_root not in sys.path:
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, DistributedSampler
+try:
+    from tqdm import tqdm
+except ImportError:
+    tqdm = None
 
 from BaseModel.dataset import build_dataset
 from BaseModel.model import build_model
@@ -366,7 +370,18 @@ def _train_worker(index: int, cfg_dict: Dict[str, Any], args_ns: argparse.Namesp
 
         optimizer.zero_grad(set_to_none=True)
         total_steps = len(train_loader)
-        for step, batch in enumerate(loader):
+        pbar = (
+            tqdm(
+                loader,
+                total=min(total_steps, max_steps) if max_steps is not None else total_steps,
+                desc=f"Epoch [{epoch + 1}/{max_epochs}] [TPU]",
+                dynamic_ncols=True,
+                leave=True,
+            )
+            if (is_main and tqdm is not None)
+            else loader
+        )
+        for step, batch in enumerate(pbar):
             images = batch["image"] if is_xla else batch["image"].to(device, non_blocking=True)
             gt_bboxes = batch["gt_bboxes"] if is_xla else batch["gt_bboxes"].to(device, non_blocking=True)
             gt_labels = batch["gt_labels"] if is_xla else batch["gt_labels"].to(device, non_blocking=True)
