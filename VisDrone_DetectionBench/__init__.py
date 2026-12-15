@@ -10,6 +10,8 @@ from .model import VisDroneBenchYOLO11n
 from .metrics import FastDetectionMAP
 from .hooks import DetectionBenchWarmupCloseMosaicHook, ModelEMAHook
 from .slot_guidance import (
+    CondensedSlotGuidanceLoss,
+    CondensedSlotGuidanceModule,
     LightweightSlotAttention,
     PositionEmbeddingSine,
     PostNeckSlotFiLMRefiner,
@@ -17,9 +19,11 @@ from .slot_guidance import (
     SlotGuidanceLoss,
     SlotGuidanceModule,
 )
+from .deformable_sampler import DeformableHRPatchSampler, MicroPatchEncoder
 from .architectures import (
     BenchBaselineYOLO11n,
     BenchSlotDeformHRYOLO11n,
+    BenchSlotDeformHRPaperYOLO11n,
     BenchQueryDetYOLO11n,
     BenchGFNetYOLO11n,
     BenchClusterCropYOLO11n,
@@ -38,8 +42,13 @@ __all__ = [
     "SlotAuxiliaryLoss",
     "SlotGuidanceModule",
     "SlotGuidanceLoss",
+    "CondensedSlotGuidanceModule",
+    "CondensedSlotGuidanceLoss",
+    "MicroPatchEncoder",
+    "DeformableHRPatchSampler",
     "BenchBaselineYOLO11n",
     "BenchSlotDeformHRYOLO11n",
+    "BenchSlotDeformHRPaperYOLO11n",
     "BenchQueryDetYOLO11n",
     "BenchGFNetYOLO11n",
     "BenchClusterCropYOLO11n",

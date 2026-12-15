@@ -774,3 +774,268 @@ class SlotAuxiliaryLoss(nn.Module):
 # Backward-compatible aliases for VisDrone_DetectionBench imports
 SlotGuidanceModule = PostNeckSlotFiLMRefiner
 SlotGuidanceLoss = SlotAuxiliaryLoss
+
+
+class CondensedSlotGuidanceModule(nn.Module):
+    """Minimal Semantic Slot Guidance Module (VisDrone_slot_deform_hr port).
+
+    Outputs class-level spatial attention posterior `attn_ori` (B, C+1, N) to guide
+    Deformable High-Res Micro-Patch Sampling (no FiLM modulation on head features).
+    """
+
+    def __init__(
+        self,
+        in_channels: Tuple[int, int, int] = (64, 128, 256),
+        slot_dim: int = 64,
+        num_classes: int = 10,
+        num_prototypes: Union[int, List[int], Tuple[int, ...]] = (2, 2, 2, 1, 2, 3, 3, 3, 2, 2),
+        num_iters: int = 1,
+        use_cosine_attn: bool = True,
+        slot_dropout: float = 0.1,
+    ):
+        super().__init__()
+        self.in_channels = tuple(in_channels)
+        self.slot_dim = int(slot_dim)
+        self.num_classes = int(num_classes)
+        self.num_iters = max(1, int(num_iters))
+        self.use_cosine_attn = bool(use_cosine_attn)
+        self.scale = self.slot_dim ** -0.5
+
+        if isinstance(num_prototypes, (list, tuple)):
+            assert len(num_prototypes) == self.num_classes
+            self.prototypes_per_class = [max(1, int(m)) for m in num_prototypes]
+        else:
+            self.prototypes_per_class = [max(1, int(num_prototypes))] * self.num_classes
+
+        self.num_fg_slots = sum(self.prototypes_per_class)
+        self.num_slots = self.num_fg_slots + 1
+
+        prior_bias: List[float] = []
+        self.cls_slot_ranges: List[Tuple[int, int]] = []
+        cursor = 0
+        for m_c in self.prototypes_per_class:
+            self.cls_slot_ranges.append((cursor, cursor + m_c))
+            cursor += m_c
+            prior_bias.extend([-math.log(float(m_c))] * m_c)
+        self.register_buffer(
+            "proto_prior_bias",
+            torch.tensor(prior_bias, dtype=torch.float32).view(1, self.num_fg_slots, 1),
+            persistent=False,
+        )
+
+        gn = min(8, self.slot_dim)
+        while self.slot_dim % gn != 0 and gn > 1:
+            gn -= 1
+        self.proj_in = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Conv2d(ch, self.slot_dim, kernel_size=1, bias=False),
+                    nn.GroupNorm(gn, self.slot_dim),
+                    nn.SiLU(inplace=True),
+                )
+                for ch in self.in_channels
+            ]
+        )
+        self.pos_embed = PositionEmbeddingSine(num_pos_feats=self.slot_dim // 2, normalize=True)
+
+        self.obj_queries = nn.Parameter(torch.randn(1, self.num_slots, self.slot_dim) * 0.05)
+        self.norm_input = nn.LayerNorm(self.slot_dim)
+        self.norm_slots = nn.LayerNorm(self.slot_dim)
+        self.to_q = nn.Linear(self.slot_dim, self.slot_dim, bias=False)
+        self.to_k = nn.Linear(self.slot_dim, self.slot_dim, bias=False)
+        self.to_v = nn.Linear(self.slot_dim, self.slot_dim, bias=False) if self.num_iters > 1 else None
+        if self.use_cosine_attn:
+            self.logit_scale = nn.Parameter(torch.tensor(math.log(10.0), dtype=torch.float32))
+        else:
+            self.logit_scale = None
+        if self.num_iters > 1:
+            self.gru = nn.GRUCell(self.slot_dim, self.slot_dim)
+            self.mlp = nn.Sequential(
+                nn.LayerNorm(self.slot_dim),
+                nn.Linear(self.slot_dim, self.slot_dim * 2),
+                nn.SiLU(inplace=True),
+                nn.Dropout(slot_dropout),
+                nn.Linear(self.slot_dim * 2, self.slot_dim),
+            )
+        else:
+            self.gru = None
+            self.mlp = None
+
+    def _aggregate_prototypes(self, dots_sub: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        fg_sub = dots_sub[:, : self.num_fg_slots, :] + self.proto_prior_bias
+        bg_dot = dots_sub[:, -1:, :]
+        cls_dots = [
+            torch.logsumexp(fg_sub[:, s:e, :], dim=1, keepdim=True)
+            for (s, e) in self.cls_slot_ranges
+        ]
+        dots_cls = torch.cat(cls_dots + [bg_dot], dim=1).clamp(-30.0, 30.0)
+        attn_ori = F.softmax(dots_cls, dim=1)
+        return dots_cls, attn_ori
+
+    def forward(self, feats: List[torch.Tensor]) -> Dict[str, Any]:
+        bs = feats[0].shape[0]
+        device = feats[0].device
+        tokens_list: List[torch.Tensor] = []
+        resolutions: List[Tuple[int, int]] = []
+
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            for proj, f in zip(self.proj_in, feats):
+                f_f = torch.nan_to_num(f.float(), nan=0.0, posinf=1e4, neginf=-1e4)
+                h, w = int(f_f.shape[2]), int(f_f.shape[3])
+                resolutions.append((h, w))
+                p = proj(f_f) + self.pos_embed(f_f)
+                tokens_list.append(p.flatten(2).transpose(1, 2))
+
+            tokens = torch.cat(tokens_list, dim=1)
+            x = self.norm_input(tokens)
+            k = self.to_k(x)
+            v = self.to_v(x) if self.to_v is not None else None
+            if self.use_cosine_attn and self.logit_scale is not None:
+                k_norm = F.normalize(k, dim=-1, eps=1e-6)
+                scale = self.logit_scale.float().clamp(min=0.0, max=math.log(20.0)).exp()
+            else:
+                k_norm = k
+                scale = self.scale
+
+            slots = self.obj_queries.float().expand(bs, -1, -1)
+            dots_sub = None
+            for it in range(self.num_iters):
+                q = self.to_q(self.norm_slots(slots))
+                if self.use_cosine_attn:
+                    q = F.normalize(q, dim=-1, eps=1e-6)
+                dots_sub = (torch.bmm(q, k_norm.transpose(1, 2)) * scale).clamp(-30.0, 30.0)
+
+                if it < self.num_iters - 1 and self.gru is not None and self.mlp is not None and v is not None:
+                    attn_w = F.softmax(dots_sub, dim=1)
+                    attn_w = attn_w / (attn_w.sum(dim=-1, keepdim=True) + 1e-6)
+                    updates = torch.bmm(attn_w, v)
+                    slots_next = self.gru(
+                        updates.reshape(-1, self.slot_dim),
+                        slots.reshape(-1, self.slot_dim),
+                    ).view(bs, self.num_slots, self.slot_dim)
+                    slots = slots_next + self.mlp(slots_next)
+
+            dots_cls, attn_ori = self._aggregate_prototypes(dots_sub)
+
+        return {
+            "attn_ori": attn_ori,
+            "dots": dots_cls,
+            "resolutions": resolutions,
+            "obj_queries": self.obj_queries,
+        }
+
+
+class CondensedSlotGuidanceLoss(nn.Module):
+    """Clean 3-term supervision for CondensedSlotGuidanceModule: FG/BG + Class CE + Orthogonality."""
+
+    def __init__(
+        self,
+        num_classes: int = 10,
+        fg_weight: float = 0.7,
+        bg_weight: float = 0.3,
+        cls_weight: float = 0.8,
+        ortho_weight: float = 0.1,
+        class_freq_max_weight: float = 2.0,
+    ):
+        super().__init__()
+        self.num_classes = int(num_classes)
+        self.fg_weight = float(fg_weight)
+        self.bg_weight = float(bg_weight)
+        self.cls_weight = float(cls_weight)
+        self.ortho_weight = float(ortho_weight)
+        self.class_freq_max_weight = float(class_freq_max_weight)
+
+    def _build_gt_masks(
+        self,
+        resolutions: List[Tuple[int, int]],
+        gt_bboxes: torch.Tensor,
+        gt_labels: torch.Tensor,
+        mask_gt: torch.Tensor,
+        img_size: Tuple[int, int],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        device = gt_bboxes.device
+        img_h, img_w = float(img_size[0]), float(img_size[1])
+        valid = mask_gt.squeeze(-1).bool()
+        lbls = gt_labels.squeeze(-1).long().clamp(0, self.num_classes - 1)
+
+        fg_list: List[torch.Tensor] = []
+        cls_list: List[torch.Tensor] = []
+
+        for h, w in resolutions:
+            ys = (torch.arange(h, device=device, dtype=torch.float32) + 0.5) * (img_h / float(h))
+            xs = (torch.arange(w, device=device, dtype=torch.float32) + 0.5) * (img_w / float(w))
+            gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+            gx_f = gx.reshape(1, 1, -1)
+            gy_f = gy.reshape(1, 1, -1)
+
+            x1 = gt_bboxes[:, :, 0:1]
+            y1 = gt_bboxes[:, :, 1:2]
+            x2 = gt_bboxes[:, :, 2:3]
+            y2 = gt_bboxes[:, :, 3:4]
+            areas = (x2 - x1).clamp(min=1.0) * (y2 - y1).clamp(min=1.0)
+
+            in_box = valid.unsqueeze(-1) & (gx_f >= x1) & (gx_f <= x2) & (gy_f >= y1) & (gy_f <= y2)
+            cost = torch.where(in_box, areas.expand_as(in_box), torch.full_like(in_box, 1e12, dtype=torch.float32))
+            min_area, min_idx = cost.min(dim=1)
+            is_fg = min_area < 1e11
+            cls_t = torch.gather(lbls, dim=1, index=min_idx)
+            cls_t = torch.where(is_fg, cls_t, torch.full_like(cls_t, self.num_classes))
+
+            fg_list.append(is_fg)
+            cls_list.append(cls_t)
+
+        return torch.cat(fg_list, dim=1), torch.cat(cls_list, dim=1)
+
+    def forward(
+        self,
+        slot_info: Dict[str, Any],
+        gt_bboxes: torch.Tensor,
+        gt_labels: torch.Tensor,
+        mask_gt: torch.Tensor,
+        img_size: Tuple[int, int],
+    ) -> Dict[str, torch.Tensor]:
+        dots = torch.nan_to_num(slot_info["dots"].float(), nan=0.0, posinf=30.0, neginf=-30.0).clamp(-30.0, 30.0)
+        attn_ori = torch.nan_to_num(slot_info["attn_ori"].float(), nan=0.0, posinf=1.0, neginf=0.0)
+        obj_queries = torch.nan_to_num(slot_info["obj_queries"].float(), nan=0.0, posinf=1e4, neginf=-1e4)
+        device = dots.device
+        zero = torch.tensor(0.0, device=device, dtype=torch.float32)
+
+        if gt_bboxes.shape[1] == 0:
+            return {"loss_slot": zero, "loss_slot_fgbg": zero, "loss_slot_cls": zero, "loss_slot_ortho": zero}
+
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            fg_mask, cls_target = self._build_gt_masks(
+                slot_info["resolutions"], gt_bboxes.float(), gt_labels, mask_gt, img_size
+            )
+            p_bg = attn_ori[:, -1, :].clamp(1e-6, 1.0 - 1e-6)
+            p_fg = (1.0 - p_bg).clamp(1e-6, 1.0 - 1e-6)
+
+            loss_fg = -torch.log(p_fg[fg_mask]).mean() if fg_mask.any() else zero
+            bg_mask = ~fg_mask
+            loss_bg = -torch.log(p_bg[bg_mask]).mean() if bg_mask.any() else zero
+            loss_fgbg = self.fg_weight * loss_fg + self.bg_weight * loss_bg
+
+            if fg_mask.any():
+                fg_logits = dots.permute(0, 2, 1)[fg_mask]
+                fg_targets = cls_target[fg_mask]
+                ce = F.cross_entropy(fg_logits, fg_targets, reduction="none")
+                counts = torch.bincount(fg_targets, minlength=self.num_classes + 1).float().clamp(min=1.0)
+                inv_w = (counts.mean() / counts).sqrt().clamp(0.5, self.class_freq_max_weight)
+                w_tok = inv_w[fg_targets]
+                loss_cls = (ce * w_tok).sum() / w_tok.sum().clamp(min=1.0)
+            else:
+                loss_cls = zero
+
+            q_norm = F.normalize(obj_queries[0], dim=-1, eps=1e-6)
+            gram = q_norm @ q_norm.t()
+            eye = torch.eye(gram.shape[0], device=device, dtype=torch.float32)
+            loss_ortho = ((gram - eye) ** 2).mean()
+
+            loss_slot = loss_fgbg + self.cls_weight * loss_cls + self.ortho_weight * loss_ortho
+
+        return {
+            "loss_slot": loss_slot,
+            "loss_slot_fgbg": loss_fgbg,
+            "loss_slot_cls": loss_cls,
+            "loss_slot_ortho": loss_ortho,
+        }

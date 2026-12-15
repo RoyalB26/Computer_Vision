@@ -1,0 +1,164 @@
+work_dir: ./work_dirs/visdrone_bench_slot_deform_hr_kaggle
+device: cuda
+seed: 0
+deterministic: true
+tqdm: true
+init_weights: false
+custom_imports:
+- VisDrone_DetectionBench.model
+- VisDrone_DetectionBench.architectures
+- VisDrone_DetectionBench.dataset
+- VisDrone_DetectionBench.metrics
+- VisDrone_DetectionBench.hooks
+model:
+  type: BenchSlotDeformHRPaperYOLO11n
+  num_classes: 10
+  pretrained: /kaggle/input/models/royalb26/yolov11/pytorch/default/1/yolo11n.pt
+  hf_filename: best.pt
+  model_cfg: yolo11n.yaml
+  box_weight: 7.5
+  cls_weight: 0.5
+  dfl_weight: 1.5
+  conf_threshold: 0.25
+  val_conf_threshold: 0.001
+  nms_threshold: 0.7
+  max_det: 500
+  nbs: 64.0
+  backbone_size: 960
+  # Block 1: Minimal Semantic Slot Guidance (VisDrone_slot_deform_hr)
+  slot_dim: 64
+  num_prototypes: [2, 2, 2, 1, 2, 3, 3, 3, 2, 2]
+  num_iters: 1
+  use_cosine_attn: true
+  slot_dropout: 0.1
+  slot_loss_weight: 0.3
+  # Blocks 2 & 3: Deformable HR Micro-Patch Sampler & Controlled P3 Fusion
+  num_patches: 192
+  patch_size: 32
+  base_patch_radius: 0.035
+  max_offset_cells: 1.5
+  class_focus_weights: [2.0, 2.0, 3.0, 0.3, 1.2, 1.5, 3.0, 3.0, 0.8, 2.0]
+  use_uncertainty_routing: true
+  uncertainty_floor: 0.2
+  spread_local_3x3: true
+  patch_dropout: 0.1
+  branch_drop_prob: 0.2
+  layer_scale_init: 0.1
+  use_patch_cls_loss: true
+  patch_loss_weight: 0.2
+  patch_cls_loss_weight: 0.3
+  # GPU-side batch augmentation
+  gpu_augment: true
+  gpu_mosaic_prob: 1.0
+  gpu_scale: 0.3
+  gpu_translate: 0.1
+  gpu_hflip_prob: 0.5
+  gpu_erasing: 0.4
+data:
+  train:
+    dataset:
+      type: VisDroneBenchLMDBDataset
+      data_root: /kaggle/working/train_data.lmdb
+      img_size:
+      - 1280
+      - 1280
+      augment: false
+      hflip_prob: 0.5
+      mosaic_prob: 0.0
+      scale: 0.0
+      translate: 0.0
+      erasing: 0.0
+      ram_mode: jpeg
+      ram_limit_gb: 1.5
+      return_uint8: true
+      test_mode: false
+      return_hwc: true
+    batch_size: 8
+    shuffle: true
+    num_workers: 2
+    prefetch_factor: 2
+    persistent_workers: true
+    pin_memory: true
+  val:
+    dataset:
+      type: VisDroneBenchLMDBDataset
+      data_root: /kaggle/working/val_data.lmdb
+      img_size: &id001
+      - 1280
+      - 1280
+      augment: false
+      ram_mode: jpeg
+      ram_limit_gb: 1.5
+      return_uint8: true
+      test_mode: true
+      return_hwc: true
+    batch_size: 4
+    shuffle: false
+    num_workers: 2
+    prefetch_factor: 2
+    pin_memory: true
+  test:
+    dataset:
+      type: VisDroneBenchLMDBDataset
+      data_root: /kaggle/working/test_data.lmdb
+      img_size: *id001
+      augment: false
+      ram_mode: null
+      return_uint8: true
+      test_mode: true
+      return_hwc: true
+    batch_size: 4
+    shuffle: false
+    num_workers: 2
+    prefetch_factor: 2
+    pin_memory: true
+optimizer:
+  type: SGD
+  lr: 0.01
+  momentum: 0.937
+  weight_decay: 0.0005
+  nesterov: true
+lr_scheduler:
+  type: CosineAnnealingLR
+  T_max: 100
+  eta_min: 0.0001
+metrics:
+  mAP:
+    type: FastDetectionMAP
+    num_classes: 10
+train_cfg:
+  max_epochs: 100
+  val_interval: 5
+  grad_clip: 10.0
+  use_amp: true
+  accumulate: 8
+  log_interval: 50000
+hooks:
+- type: ExcelTracker
+  filename: training_metrics.xlsx
+  track_gradients: true
+  grad_interval: 50
+  auto_save: true
+  resume: true
+  submodules:
+  - yolo_model
+  - yolo_model.model.23
+  - slot_guidance
+  - patch_sampler
+- type: DetectionBenchWarmupCloseMosaicHook
+  warmup_epochs: 3
+  start_factor: 0.1
+  close_mosaic_epochs: 10
+- type: ModelEMAHook
+  decay: 0.9999
+  tau: 2000.0
+- type: CheckpointHook
+  interval: 5
+  save_best: mAP_50
+  mode: max
+  max_keep_ckpts: 5
+  filename_tmpl: epoch_{}.pth
+- type: EarlyStoppingHook
+  monitor: mAP_50
+  patience: 25
+  mode: max

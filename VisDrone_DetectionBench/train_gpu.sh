@@ -5,7 +5,7 @@ set -euo pipefail
 # VisDrone_DetectionBench — Train ANY Model on GPU (Single-GPU or Multi-GPU DDP)
 #
 # Supported models:
-#   baseline | proposed | querydet | gfnet | clustercrop
+#   baseline | proposed | slot_deform_hr | querydet | gfnet | clustercrop
 #   OR pass any custom .yaml config path directly
 #
 # Usage:
@@ -93,13 +93,13 @@ if [[ -f "${MODEL_ARG}" ]]; then
   WORK_DIR="${REPO_ROOT}/work_dirs/visdrone_bench_${STEM}"
 else
   case "${MODEL_ARG}" in
-    baseline|proposed|querydet|gfnet|clustercrop)
+    baseline|proposed|slot_deform_hr|querydet|gfnet|clustercrop)
       CFG="VisDrone_DetectionBench/configs/${MODEL_ARG}_${ENV_NAME}.yaml"
       WORK_DIR="${REPO_ROOT}/work_dirs/visdrone_bench_${MODEL_ARG}_${ENV_NAME}"
       ;;
     *)
       echo "[ERROR] Unknown model '${MODEL_ARG}'."
-      echo "Valid models: baseline | proposed | querydet | gfnet | clustercrop (or a .yaml file path)"
+      echo "Valid models: baseline | proposed | slot_deform_hr | querydet | gfnet | clustercrop (or a .yaml file path)"
       exit 1
       ;;
   esac
