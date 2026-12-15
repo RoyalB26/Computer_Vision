@@ -26,7 +26,6 @@ import lmdb
 import numpy as np
 from PIL import Image, ImageDraw
 import torch
-from tqdm import tqdm
 
 from BaseModel.model import build_model
 from BaseModel.utils import Config, get_device, load_checkpoint
@@ -264,7 +263,7 @@ def run_on_images(model, input_path: str, img_size: int, device: torch.device, o
     else:
         raise FileNotFoundError(f"Input path not found: {input_path}")
 
-    for p in tqdm(paths, desc="Inferring images"):
+    for p in paths:
         pil_img = Image.open(p).convert("RGB")
         preds = _infer_single_pil(
             model,
@@ -311,7 +310,7 @@ def run_on_lmdb(
     stats: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
 
     with env.begin(write=False) as txn:
-        for idx in tqdm(range(total), desc=f"Evaluating {os.path.basename(lmdb_path)}"):
+        for idx in range(total):
             sample = pickle.loads(txn.get(keys[idx]))
             pil_img = Image.open(io.BytesIO(sample["image"])).convert("RGB")
             filename = sample.get("filename", f"{idx:06d}.jpg")
