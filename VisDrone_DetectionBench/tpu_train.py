@@ -289,8 +289,24 @@ def _train_worker(index: int, cfg_dict: Dict[str, Any], args_ns: argparse.Namesp
     max_steps = args_ns.max_steps
 
     best_loss = float("inf")
+    start_epoch = 0
 
-    for epoch in range(max_epochs):
+    if getattr(args_ns, "resume", None) and os.path.isfile(args_ns.resume):
+        ckpt_in = torch.load(args_ns.resume, map_location="cpu")
+        sd = ckpt_in.get("state_dict", ckpt_in)
+        model.load_state_dict(sd, strict=False)
+        if isinstance(ckpt_in, dict) and "optimizer" in ckpt_in:
+            try:
+                optimizer.load_state_dict(ckpt_in["optimizer"])
+            except Exception as exc:
+                if is_main:
+                    print(f"[TPUTrain] Warning: could not restore optimizer state ({exc})")
+        if isinstance(ckpt_in, dict) and "epoch" in ckpt_in:
+            start_epoch = int(ckpt_in["epoch"])
+        if is_main:
+            print(f"[TPUTrain] Resumed from {args_ns.resume} (start_epoch={start_epoch})")
+
+    for epoch in range(start_epoch, max_epochs):
         if sampler is not None:
             sampler.set_epoch(epoch)
 
@@ -400,6 +416,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description="TPU/XLA Training Script for VisDrone_DetectionBench")
     parser.add_argument("--config", type=str, required=True, help="Path to YAML config (e.g. configs/proposed_tpu.yaml)")
     parser.add_argument("--work-dir", type=str, default=None, help="Override work_dir")
+    parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume training from")
     parser.add_argument("--epochs", type=int, default=None, help="Override max_epochs")
     parser.add_argument("--max-steps", type=int, default=None, help="Limit steps per epoch (for dry-run smoke testing)")
     parser.add_argument("--nprocs", type=int, default=None, help="TPU cores for xmp.spawn (default: auto)")
