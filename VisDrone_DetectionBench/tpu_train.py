@@ -284,6 +284,7 @@ def _train_worker(index: int, cfg_dict: Dict[str, Any], args_ns: argparse.Namesp
     eta_min = float(cfg.lr_scheduler.get("eta_min", 0.0001)) if "lr_scheduler" in cfg else 0.0001
     grad_clip = float(cfg.train_cfg.get("grad_clip", 10.0))
     use_bf16 = bool(cfg.train_cfg.get("use_amp", True))
+    accumulate = max(1, int(cfg.train_cfg.get("accumulate", 1)))
     save_interval = int(getattr(cfg.train_cfg, "save_interval", 5))
     log_interval = int(cfg.train_cfg.get("log_interval", 20))
     max_steps = args_ns.max_steps
@@ -348,13 +349,14 @@ def _train_worker(index: int, cfg_dict: Dict[str, Any], args_ns: argparse.Namesp
         loss_sum = 0.0
         steps_done = 0
 
+        optimizer.zero_grad(set_to_none=True)
+        total_steps = len(train_loader)
         for step, batch in enumerate(loader):
             images = batch["image"] if is_xla else batch["image"].to(device, non_blocking=True)
             gt_bboxes = batch["gt_bboxes"] if is_xla else batch["gt_bboxes"].to(device, non_blocking=True)
             gt_labels = batch["gt_labels"] if is_xla else batch["gt_labels"].to(device, non_blocking=True)
             mask_gt = batch["mask_gt"] if is_xla else batch["mask_gt"].to(device, non_blocking=True)
 
-            optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=autocast_device, dtype=autocast_dtype, enabled=autocast_enabled):
                 loss_dict = _forward_model_tpu(
                     model=model,
@@ -372,16 +374,18 @@ def _train_worker(index: int, cfg_dict: Dict[str, Any], args_ns: argparse.Namesp
                 loss = loss_dict["loss"]
 
             loss.backward()
-            if grad_clip > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-
-            if is_xla:
-                xm.optimizer_step(optimizer)
-            else:
-                optimizer.step()
-
             steps_done += 1
-            if (step + 1) % log_interval == 0 or (max_steps is not None and steps_done >= max_steps):
+            is_last_step = (step + 1 == total_steps) or (max_steps is not None and steps_done >= max_steps)
+            if (step + 1) % accumulate == 0 or is_last_step:
+                if grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                if is_xla:
+                    xm.optimizer_step(optimizer)
+                else:
+                    optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+
+            if (step + 1) % log_interval == 0 or is_last_step:
                 val_l = float(loss.detach().cpu().item())
                 loss_sum += val_l
                 if is_main:
