@@ -45,8 +45,9 @@ def _sync_tpu_step(backend: str, xm: Any = None) -> None:
     """Flush/synchronize TPU device queue so micro-batches never pile up in HBM."""
     if backend == "torch_xla" and xm is not None:
         xm.mark_step()
-    elif backend == "torch_tpu" and hasattr(torch, "tpu") and hasattr(torch.tpu, "synchronize"):
-        torch.tpu.synchronize()
+    elif backend == "torch_tpu":
+        if hasattr(torch, "accelerator") and hasattr(torch.accelerator, "synchronize"):
+            torch.accelerator.synchronize()
 
 
 def _detect_tpu_backend() -> str:
